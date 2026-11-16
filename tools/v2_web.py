@@ -43,11 +43,14 @@ class BoardLink:
         self.buffer = bytearray()
 
         self.telemetry = None          # 最近一帧遥测的解码结果
+        self.motor = None              # 最近一帧电机状态 (0x7C) 的解码结果
         self.rc = None                 # 最近一帧遥控的解码结果
         self.telemetry_count = 0
+        self.motor_count = 0
         self.rc_count = 0
         self.bad_bytes = 0
         self.tel_ts = 0.0
+        self.motor_ts = 0.0
         self.rc_ts = 0.0
         self.started = time.time()
         self.error = ""
@@ -79,6 +82,8 @@ class BoardLink:
             head = self.buffer[0]
             if head == mon.HEAD:
                 need, decoder = mon.FRAME_SIZE, mon.decode
+            elif head == mon.MOTOR_HEAD:
+                need, decoder = mon.MOTOR_SIZE, mon.decode_motor
             elif head == mon.RC_HEAD:
                 need, decoder = mon.RC_SIZE, mon.decode_rc
             else:
@@ -104,6 +109,10 @@ class BoardLink:
                     self._tel_hist.append((now, self.telemetry_count))
                     while len(self._tel_hist) > 100:
                         self._tel_hist.pop(0)
+                elif head == mon.MOTOR_HEAD:
+                    self.motor = info
+                    self.motor_count += 1
+                    self.motor_ts = now
                 else:
                     self.rc = info
                     self.rc_count += 1
@@ -138,9 +147,12 @@ class BoardLink:
     def snapshot(self):
         with self.lock:
             tel = dict(self.telemetry) if self.telemetry else None
+            mot = dict(self.motor) if self.motor else None
             rc = dict(self.rc) if self.rc else None
             if tel is not None:
                 tel.pop("raw", None)
+            if mot is not None:
+                mot.pop("raw", None)
             if rc is not None:
                 rc.pop("raw", None)
 
@@ -151,6 +163,7 @@ class BoardLink:
                 if span > 0.5:
                     hz = (hist[-1][1] - hist[0][1]) / span
             age_tel = (time.time() - self.tel_ts) if self.tel_ts else None
+            age_mot = (time.time() - self.motor_ts) if self.motor_ts else None
             age_rc = (time.time() - self.rc_ts) if self.rc_ts else None
 
             return {
@@ -158,13 +171,16 @@ class BoardLink:
                 "port": self.port,
                 "uptime_s": round(time.time() - self.started, 1),
                 "telemetry": tel,
+                "motor": mot,
                 "rc": rc,
                 "link": {
                     "telemetry_frames": self.telemetry_count,
+                    "motor_frames": self.motor_count,
                     "rc_frames": self.rc_count,
                     "telemetry_hz": round(hz, 1),
                     "bad_bytes": self.bad_bytes,
                     "telemetry_age_s": None if age_tel is None else round(age_tel, 2),
+                    "motor_age_s": None if age_mot is None else round(age_mot, 2),
                     "rc_age_s": None if age_rc is None else round(age_rc, 2),
                     "error": self.error,
                 },
@@ -247,6 +263,17 @@ small{color:var(--dim)}
   </div>
 
   <div class="card">
+    <h2>电机（达妙 DM-H65, CAN 1Mbps）</h2>
+    <div class="row"><span class="k"><span id="lmot" class="dot"></span>左轮 ID2</span><span class="v" id="ml">--</span></div>
+    <div class="row"><span class="k">左 目标/实际 ω</span><span class="v" id="mlw">--</span></div>
+    <div class="row"><span class="k">左 扭矩 / ERR / 温度</span><span class="v" id="mlt">--</span></div>
+    <div class="row"><span class="k"><span id="rmot" class="dot"></span>右轮 ID1</span><span class="v" id="mr">--</span></div>
+    <div class="row"><span class="k">右 目标/实际 ω</span><span class="v" id="mrw">--</span></div>
+    <div class="row"><span class="k">右 扭矩 / ERR / 温度</span><span class="v" id="mrt">--</span></div>
+    <div class="row"><span class="k">CAN 发送失败 / 反馈帧</span><span class="v" id="mcan">--</span></div>
+  </div>
+
+  <div class="card">
     <h2>遥控手柄（CH554G）</h2>
     <div class="row"><span class="k"><span id="rcdot" class="dot"></span>在线</span><span class="v" id="rconline">--</span></div>
     <div class="row"><span class="k">左摇杆 X</span><span class="v" id="rcx">--</span></div>
@@ -313,7 +340,7 @@ async function tick() {
   try { s = await (await fetch("/api/state", {cache: "no-store"})).json(); }
   catch (e) { setText("link", "连不上服务"); return; }
 
-  const t = s.telemetry, rc = s.rc, L = s.link;
+  const t = s.telemetry, m = s.motor, rc = s.rc, L = s.link;
 
   // 模式
   const mode = t ? t.mode : null;
@@ -363,6 +390,24 @@ async function tick() {
   } else {
     document.getElementById("rcdot").className = "dot";
     setText("rconline", "还没收到");
+  }
+
+  if (m) {
+    document.getElementById("lmot").className = "dot" + (m.l_online ? " on" : "");
+    document.getElementById("rmot").className = "dot" + (m.r_online ? " on" : "");
+    setText("ml", (m.l_online ? "在线" : "离线") + (m.l_enabled ? " · 使能" : " · 未使能"));
+    setText("mr", (m.r_online ? "在线" : "离线") + (m.r_enabled ? " · 使能" : " · 未使能"));
+    setText("mlw", num(m.target_omega[0], 2) + " / " + num(m.actual_omega[0], 2) + " rad/s");
+    setText("mrw", num(m.target_omega[1], 2) + " / " + num(m.actual_omega[1], 2) + " rad/s");
+    setText("mlt", num(m.torque[0], 2) + " Nm / " + m.err[0] + " / " +
+                   m.mos_temp[0] + "°C(线圈 " + m.coil_temp[0] + "°C)");
+    setText("mrt", num(m.torque[1], 2) + " Nm / " + m.err[1] + " / " +
+                   m.mos_temp[1] + "°C(线圈 " + m.coil_temp[1] + "°C)");
+    setText("mcan", m.tx_fail + " / " + m.fb_count + (m.push_mode ? "  ·  PUSH(失能)" : ""));
+  } else {
+    document.getElementById("lmot").className = "dot";
+    document.getElementById("rmot").className = "dot";
+    setText("ml", "还没收到 0x7C 帧");
   }
 
   setText("lport", s.port);

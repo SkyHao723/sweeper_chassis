@@ -9,26 +9,33 @@
 #include "aht20.h"
 #include "telemetry.h"
 #include "rc.h"
+#include "can_dm.h"
+#include "motion.h"
 
 /**
   ******************************************************************************
   * @file    main.c
-  * @brief   底盘主控 V2 (STM32F103C8T6) —— 点灯 + 模式 + IMU + 温湿度 + 遥控输入 + 上行遥测
+  * @brief   底盘主控 V2 (STM32F103C8T6) —— 电机 CAN 控制 + 点灯 + 模式 + IMU + 温湿度 + 遥控输入 + 上行遥测
   *
   * 屏幕 8 行:
   *   0  TB01 CHASSIS V2
   *   1  CLK 72 MODE HOST    ← CLK 不是 72 说明 8MHz 晶振没起振
-  *   2  IMU 0x67 AHT OK     ← IMU 探测到的地址(0=没找到) / AHT20 状态
-  *   3  RC OK X310 Y-120 h5 ← 手柄在线? 左摇杆千分制 + 十字键
-  *   4  a 0.01 -0.02 1.00   ← 加速度, 单位 g
-  *   5  g 0.1 -0.2 0.3      ← 角速度, 单位 °/s
-  *   6  T 25.3C H 45.2%     ← AHT20 温度(°C) / 湿度(%RH)
+  *   2  MOT LOK E1 RLOK E1  ← 左/右电机: 在线? 已使能?
+  *   3  TGT L12.3 R-11.9    ← 目标角速度 rad/s (斜坡后, 含安装方向)
+  *   4  ACT L12.1 R-11.8    ← 实际角速度 rad/s
+  *   5  ERR 1/1 31/30C      ← 左/右 ERR 码, MOS 温度 ℃
+  *   6  IMU 0x67 AHT OK     ← IMU 探测到的地址(0=没找到) / AHT20 状态
   *   7  RX 12 RJ 0 RUN 5    ← 上位机速度帧数 / 被丢帧数 / 运行秒数
   *
   * 三种模式 (见 mode.h):
   *   HOST 上位机控制  灯=蓝   接受上位机速度命令
-  *   RC   遥控        灯=绿   用左摇杆开车(指令进遥测的 vx/wz), 忽略上位机速度命令
-  *   PUSH 推行        灯=橙   电机释放, 忽略上位机速度命令
+  *   RC   遥控        灯=绿   用左摇杆开车, 忽略上位机速度命令
+  *   PUSH 推行        灯=橙   电机失能, 人工推车
+  *
+  * 电机链路 (见 can_dm.h / motion.h):
+  *   达妙 DM 轮毂电机 x2, CAN1 1 Mbps (PA12=TX, PA11=RX), 速度模式
+  *   左轮 CAN_ID 2 / MST 0x12, 右轮 CAN_ID 1 / MST 0x11
+  *   指令源 -> 缓起缓停 -> 差速逆解 -> 0x200+ID 速度帧, 20 ms 一拍
   *
   * 切换方式:
   *   1) 按板载按键 PA15: 每按一下切下一个 (HOST -> RC -> PUSH -> HOST)
@@ -41,8 +48,9 @@
   *   接收器(USB, 15B HID @500Hz) -> CH554G -> USART3(PB10/PB11) 115200 -> 本固件解析
   *   没接 CH554G 时, 可以用 tools/v2_gamepad.py 从调试串口发 0x78 注入帧验证同一套逻辑。
   *
-  * 上行 (20Hz 两种帧, 都走 USART1):
+  * 上行 (20Hz 三种帧, 都走 USART1):
   *   0x7E 32 字节遥测: 模式/速度指令/加速度/角速度/IMU 温度/湿度/AHT20 温度/统计 (telemetry.h)
+  *   0x7C 24 字节电机: 目标/实际 omega, 扭矩, ERR, MOS/线圈温度, CAN 统计 (telemetry.h)
   *   0x79 19 字节遥控: 手柄 15 字节原始数据 + 在线标志 (rc.h)
   *
   * 传感器:
@@ -65,7 +73,8 @@ static const uint8_t mode_led_color[MODE_COUNT][3] = {
 #define IMU_PERIOD_TICKS 5u    /* 50ms -> 20Hz */
 #define TELEMETRY_TICKS 5u     /* 50ms -> 20Hz */
 #define AHT_TRIGGER_TICKS 50u  /* 500ms 采一次温湿度 */
-#define SCREEN_TICKS 20u       /* 200ms 刷一次传感器数值 */
+#define SCREEN_TICKS 20u       /* 200ms 刷一次屏幕 */
+#define MOTION_TICKS 2u        /* 20ms -> 运动控制一拍 (与旧底盘固件一致) */
 
 /* ---------------------------- 字符串拼装 ---------------------------- */
 
@@ -229,9 +238,8 @@ static void Show_Counters(uint8_t oled_ok, uint32_t run_seconds)
     Ssd1306_ShowLine(7, line);
 }
 
-/* 第 3 行: 手柄状态 + 左摇杆千分制 + 十字键 + 按钮 */
-static void Show_Rc(uint8_t oled_ok, uint8_t online, int16_t x_permille,
-                    int16_t y_permille, uint8_t hat, uint8_t buttons)
+/* 第 2..5 行: 电机状态 / 目标 / 实际 / ERR+温度 */
+static void Show_Motors(uint8_t oled_ok)
 {
     char line[22];
     uint8_t pos;
@@ -241,90 +249,71 @@ static void Show_Rc(uint8_t oled_ok, uint8_t online, int16_t x_permille,
         return;
     }
 
+    /* 第 2 行: MOT LOK E1 ROK E1  (OK=反馈在线, E1=已使能) */
     Line_Reset(line, &pos);
-    if (online == 0u)
-    {
-        Line_AppendText(line, &pos, "RC -- (no pad)");
-        Ssd1306_ShowLine(3, line);
-        return;
-    }
-
-    Line_AppendText(line, &pos, "RC X");
-    Line_AppendFixed(line, &pos, (int32_t)x_permille, 0u);
-    Line_AppendText(line, &pos, " Y");
-    Line_AppendFixed(line, &pos, (int32_t)y_permille, 0u);
-    Line_AppendText(line, &pos, " h");
-    Line_AppendU32(line, &pos, hat);
-    if (buttons != 0u)
-    {
-        Line_AppendText(line, &pos, " b");
-        Line_AppendHex8(line, &pos, buttons);
-    }
-    Ssd1306_ShowLine(3, line);
-}
-
-/* 第 2/3/4/5 行: 传感器状态与数值 */
-static void Show_Sensors(uint8_t oled_ok, uint8_t imu_ok, uint8_t aht_ok,
-                         const Icm42670_Sample *imu, int16_t aht_temp_c100,
-                         uint16_t rh_100)
-{
-    char line[22];
-    uint8_t pos;
-
-    if (oled_ok == 0u)
-    {
-        return;
-    }
-
-    /* 第 2 行: IMU 0x68 AHT OK */
-    Line_Reset(line, &pos);
-    Line_AppendText(line, &pos, "IMU ");
-    Line_AppendHex8(line, &pos, Icm42670_Address());
-    Line_AppendText(line, &pos, " AHT ");
-    Line_AppendText(line, &pos, (aht_ok != 0u) ? "OK" : "ERR");
+    Line_AppendText(line, &pos, "MOT L");
+    Line_AppendText(line, &pos, (CanDm_Online(0u) != 0u) ? "OK" : "--");
+    Line_AppendText(line, &pos, (CanDm_Enabled(0u) != 0u) ? " E1" : " E0");
+    Line_AppendText(line, &pos, " R");
+    Line_AppendText(line, &pos, (CanDm_Online(1u) != 0u) ? "OK" : "--");
+    Line_AppendText(line, &pos, (CanDm_Enabled(1u) != 0u) ? " E1" : " E0");
     Ssd1306_ShowLine(2, line);
 
+    /* 第 3 行: TGT L12.3 R-11.9  (目标 rad/s, 一位小数) */
+    Line_Reset(line, &pos);
+    Line_AppendText(line, &pos, "TGT L");
+    Line_AppendFixed(line, &pos, (int32_t)(Motion_TargetOmega(0u) * 10.0f), 1u);
+    Line_AppendText(line, &pos, " R");
+    Line_AppendFixed(line, &pos, (int32_t)(Motion_TargetOmega(1u) * 10.0f), 1u);
+    Ssd1306_ShowLine(3, line);
+
+    /* 第 4 行: ACT L12.1 R-11.8  (实际 rad/s) */
+    Line_Reset(line, &pos);
+    Line_AppendText(line, &pos, "ACT L");
+    Line_AppendFixed(line, &pos, (int32_t)(Motion_ActualOmega(0u) * 10.0f), 1u);
+    Line_AppendText(line, &pos, " R");
+    Line_AppendFixed(line, &pos, (int32_t)(Motion_ActualOmega(1u) * 10.0f), 1u);
+    Ssd1306_ShowLine(4, line);
+
+    /* 第 5 行: ERR 1/1 31/30C  (左/右 ERR 码, MOS 温度) */
+    Line_Reset(line, &pos);
+    Line_AppendText(line, &pos, "ERR ");
+    Line_AppendU32(line, &pos, CanDm_GetState(0u)->err);
+    Line_AppendText(line, &pos, "/");
+    Line_AppendU32(line, &pos, CanDm_GetState(1u)->err);
+    Line_AppendText(line, &pos, " ");
+    Line_AppendU32(line, &pos, CanDm_GetState(0u)->mos_temp);
+    Line_AppendText(line, &pos, "/");
+    Line_AppendU32(line, &pos, CanDm_GetState(1u)->mos_temp);
+    Line_AppendText(line, &pos, "C");
+    Ssd1306_ShowLine(5, line);
+}
+
+/* 第 6 行: 传感器状态 (详细数值看网页/遥测帧) */
+static void Show_SensorStatus(uint8_t oled_ok, uint8_t imu_ok, uint8_t aht_ok,
+                              int16_t aht_temp_c100)
+{
+    char line[22];
+    uint8_t pos;
+
+    if (oled_ok == 0u)
+    {
+        return;
+    }
+
+    Line_Reset(line, &pos);
+    Line_AppendText(line, &pos, "IMU");
+    Line_AppendHex8(line, &pos, Icm42670_Address());
     if (imu_ok == 0u)
     {
-        Ssd1306_ShowLine(4, "a -- no imu --");
-        Ssd1306_ShowLine(5, "g -- no imu --");
+        Line_AppendText(line, &pos, "(x)");
     }
-    else
-    {
-        /* 第 4 行: 加速度, 单位 g, 两位小数 (mg -> 0.01g 是 /10) */
-        Line_Reset(line, &pos);
-        Line_AppendText(line, &pos, "a ");
-        Line_AppendFixed(line, &pos, (int32_t)(imu->acc_mg[0] / 10), 2u);
-        Line_AppendText(line, &pos, " ");
-        Line_AppendFixed(line, &pos, (int32_t)(imu->acc_mg[1] / 10), 2u);
-        Line_AppendText(line, &pos, " ");
-        Line_AppendFixed(line, &pos, (int32_t)(imu->acc_mg[2] / 10), 2u);
-        Ssd1306_ShowLine(4, line);
-
-        /* 第 5 行: 角速度, 单位 °/s, 一位小数 (0.1dps -> /1) */
-        Line_Reset(line, &pos);
-        Line_AppendText(line, &pos, "g ");
-        Line_AppendFixed(line, &pos, (int32_t)imu->gyro_0d1dps[0], 1u);
-        Line_AppendText(line, &pos, " ");
-        Line_AppendFixed(line, &pos, (int32_t)imu->gyro_0d1dps[1], 1u);
-        Line_AppendText(line, &pos, " ");
-        Line_AppendFixed(line, &pos, (int32_t)imu->gyro_0d1dps[2], 1u);
-        Ssd1306_ShowLine(5, line);
-    }
-
-    /* 第 6 行: T 25.3C H 45.2% */
-    Line_Reset(line, &pos);
+    Line_AppendText(line, &pos, " AHT ");
+    Line_AppendText(line, &pos, (aht_ok != 0u) ? "OK" : "ERR");
     if (aht_ok != 0u)
     {
-        Line_AppendText(line, &pos, "T ");
+        Line_AppendText(line, &pos, " T");
         Line_AppendFixed(line, &pos, (int32_t)(aht_temp_c100 / 10), 1u);
-        Line_AppendText(line, &pos, "C H ");
-        Line_AppendFixed(line, &pos, (int32_t)(rh_100 / 10), 1u);
-        Line_AppendText(line, &pos, "%");
-    }
-    else
-    {
-        Line_AppendText(line, &pos, "T -- H -- (no aht20)");
     }
     Ssd1306_ShowLine(6, line);
 }
@@ -352,8 +341,10 @@ static void Show_BoardInfo(uint8_t oled_ok)
     Board_UartSendU32(WS2812_BRIGHTNESS_PERCENT);
     Board_UartSend(" %\r\n");
     Board_UartSend("KEY    = PA15: press to switch mode\r\n");
-    Board_UartSend("UART   = mode cmd: 7A 02 <mode> 00 00 00 <bcc> 7D\r\n");
-    Board_UartSend("UPLINK = telemetry 32B @20Hz + rc 19B @20Hz\r\n");
+    Board_UartSend("UART   = speed 7B 11B / mode 7A 02 <mode> / inject 78\r\n");
+    Board_UartSend("UPLINK = tel 32B + motor 24B + rc 19B, all @20Hz\r\n");
+    Board_UartSend("CAN    = 1Mbps PA12=TX PA11=RX, DM speed mode\r\n");
+    Board_UartSend("MOTOR  = left ID2/MST0x12, right ID1/MST0x11\r\n");
     Board_UartSend("IMU    = ICM-42670-P on hardware I2C1 (PB6/PB7)\r\n");
     Board_UartSend("AHT20  = on soft I2C (PB8/PB9), 500ms sample\r\n");
     Board_UartSend("RC     = USART3 PB11 RX, 115200, 15B HID @500Hz\r\n");
@@ -407,8 +398,9 @@ int main(void)
     Telemetry_Data telemetry;
     uint16_t rx_count;
     uint16_t rj_count;
-    int16_t rc_x_permille = 0;
-    int16_t rc_y_permille = 0;
+    uint8_t can_ok;
+    uint32_t now_ms;
+    Telemetry_MotorData motor;
 
     Board_DwtInit();
     Board_SwdOnly();       /* 先关 JTAG, PA15 才能当普通 IO */
@@ -422,6 +414,14 @@ int main(void)
     oled_ok = Ssd1306_Init();
     aht_ok = Aht20_Init();
     imu_ok = Icm42670_Init();
+
+    /* 电机 CAN: 初始化 -> 写速度模式 + 使能 -> 运动控制状态清零 */
+    can_ok = CanDm_Init();
+    if (can_ok != 0u)
+    {
+        CanDm_Startup();
+    }
+    Motion_Init();
 
     imu_last_ok = 0;
     aht_last_ok = aht_ok;
@@ -449,11 +449,25 @@ int main(void)
     Board_UartSend("[aht20] ");
     Board_UartSend((aht_ok != 0u) ? "OK\r\n" : "FAIL\r\n");
 
+    /* 电机 / CAN 自检结果 */
+    Board_UartSend("[can] init=");
+    Board_UartSend((can_ok != 0u) ? "OK" : "FAIL");
+    Board_UartSend(" ctrl_mode=VELOCITY(3) enable sent, fb=");
+    Board_UartSendU32(CanDm_FbCount());
+    Board_UartSend(" tx_fail=");
+    Board_UartSendU32(CanDm_TxFailCount());
+    Board_UartSend("\r\n");
+    Board_UartSend("[motor] left=ID ");
+    Board_UartSendU32(CAN_DM_LEFT_CAN_ID);
+    Board_UartSend(" / MST 0x12, right=ID ");
+    Board_UartSendU32(CAN_DM_RIGHT_CAN_ID);
+    Board_UartSend(" / MST 0x11, ramp VX 1.0/0.8 m/s^2\r\n");
+
     /* 上电默认模式: 灯色 + 屏幕 + 一行日志 */
     old_mode = Mode_Get();
     Show_Mode(oled_ok, old_mode);
-    Show_Rc(oled_ok, 0u, 0, 0, 0u, 0u);
-    Show_Sensors(oled_ok, imu_last_ok, aht_last_ok, &imu_last, aht_temp_c100, rh_100);
+    Show_Motors(oled_ok);
+    Show_SensorStatus(oled_ok, imu_last_ok, aht_last_ok, aht_temp_c100);
     Show_Counters(oled_ok, 0u);
     Board_UartSend("[mode] power on = ");
     Board_UartSend(Mode_Name(old_mode));
@@ -463,6 +477,7 @@ int main(void)
     {
         Delay_ms(TICK_MS);
         tick++;
+        now_ms = tick * TICK_MS;
 
         /* ---- 收上位机串口数据 (每次最多 128 字节, 不阻塞)
                字节由 USART1 中断搬进 256B 环形缓冲, 这里排空;
@@ -480,6 +495,13 @@ int main(void)
 
         /* ---- 遥控手柄: 解析 USART3 收到的字节 (CH554G 转发的 15B 原始帧) ---- */
         Rc_Poll();
+
+        /* ---- 电机: 收反馈 + 每 20ms 跑一拍运动控制 (斜坡/逆解/下发) ---- */
+        CanDm_Poll(now_ms);
+        if ((tick % MOTION_TICKS) == 0u)
+        {
+            Motion_Tick(now_ms);
+        }
 
         /* ---- 按键: 连续 3 次采样(30ms)一致才认边沿, 按下时切模式 ---- */
         if (Board_KeyDown() != 0u)
@@ -568,20 +590,8 @@ int main(void)
             telemetry.imu_ok = imu_last_ok;
             telemetry.aht_ok = Aht20_HasSample();
 
-            /* 速度指令: HOST = 上位机命令, RC = 左摇杆映射, PUSH = 0 */
-            if (Mode_Get() == MODE_RC)
-            {
-                Rc_GetCmd(&telemetry.vx_mm_s, &telemetry.wz_mrad_s);
-            }
-            else if (Mode_Get() == MODE_HOST)
-            {
-                Proto_GetHostCmd(&telemetry.vx_mm_s, &telemetry.wz_mrad_s);
-            }
-            else
-            {
-                telemetry.vx_mm_s = 0;
-                telemetry.wz_mrad_s = 0;
-            }
+            /* 速度指令: 上报"斜坡之后、真正下发"的指令 (HOST/RC/PUSH 由 motion 统一处理) */
+            Motion_GetCmd(&telemetry.vx_mm_s, &telemetry.wz_mrad_s);
 
             for (byte = 0; byte < 3u; byte++)
             {
@@ -596,16 +606,36 @@ int main(void)
             telemetry.rj_count = (uint8_t)((rj_count > 255u) ? 255u : rj_count);
 
             (void)Telemetry_Send(&telemetry);
+
+            /* 电机状态帧 0x7C (24 字节) */
+            motor.l_online = CanDm_Online(0u);
+            motor.r_online = CanDm_Online(1u);
+            motor.l_enabled = CanDm_Enabled(0u);
+            motor.r_enabled = CanDm_Enabled(1u);
+            motor.can_ok = can_ok;
+            motor.push_mode = Motion_PushMode();
+            for (byte = 0; byte < 2u; byte++)
+            {
+                motor.target_omega[byte] = Motion_TargetOmega(byte);
+                motor.actual_omega[byte] = Motion_ActualOmega(byte);
+                motor.torque_nm[byte] = (byte == 0u) ? CanDm_GetState(0u)->tq_nm
+                                                     : CanDm_GetState(1u)->tq_nm;
+                motor.err[byte] = CanDm_GetState(byte)->err;
+                motor.mos_temp[byte] = CanDm_GetState(byte)->mos_temp;
+                motor.coil_temp[byte] = CanDm_GetState(byte)->coil_temp;
+            }
+            motor.tx_fail = CanDm_TxFailCount();
+            motor.fb_count = CanDm_FbCount();
+            (void)Telemetry_SendMotor(&motor);
+
             (void)Rc_SendFrame(); /* 手柄 15B 原始数据也 20Hz 带给上位机 */
         }
 
-        /* ---- 屏幕: 200ms 刷一次传感器数值 ---- */
+        /* ---- 屏幕: 200ms 刷一次电机与传感器状态 ---- */
         if ((tick % SCREEN_TICKS) == 0u)
         {
-            Rc_GetStickPermille(&rc_x_permille, &rc_y_permille);
-            Show_Rc(oled_ok, Rc_Online(), rc_x_permille, rc_y_permille,
-                    Rc_Get()->hat, Rc_Get()->buttons);
-            Show_Sensors(oled_ok, imu_last_ok, aht_last_ok, &imu_last, aht_temp_c100, rh_100);
+            Show_Motors(oled_ok);
+            Show_SensorStatus(oled_ok, imu_last_ok, aht_last_ok, aht_temp_c100);
         }
 
         /* ---- 1s 刷一次计数和运行时间 ---- */

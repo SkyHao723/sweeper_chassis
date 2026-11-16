@@ -71,4 +71,66 @@ uint16_t Telemetry_SentCount(void);
 /* 最近一次发出的帧 (调试用: 没接串口时可用调试器 dump 这段 RAM 核对数据) */
 const volatile uint8_t *Telemetry_LastFrame(void);
 
+/* ==========================================================================
+ * 第二类上行帧: 电机状态 (24 字节, 20Hz, 帧头 0x7C)
+ * 独立于 0x7E 遥测帧, 好处是上位机老解析器不受影响, 可分别订阅。
+ *
+ *   [0]     0x7C 帧头
+ *   [1]     flags bit0=左在线 bit1=右在线 bit2=左使能 bit3=右使能
+ *                 bit4=CAN 初始化失败  bit5=PUSH(电机已释放)
+ *   [2..3]  左目标 omega x100 (int16 BE, rad/s, 已含安装方向)
+ *   [4..5]  右目标 omega x100
+ *   [6..7]  左实际 omega x100
+ *   [8..9]  右实际 omega x100
+ *   [10..11]左扭矩 x100 (int16 BE, Nm)
+ *   [12..13]右扭矩 x100
+ *   [14]    左 ERR (0=失能 1=使能 其它=故障)
+ *   [15]    右 ERR
+ *   [16]    左 MOS 温度 [17] 右 MOS 温度
+ *   [18]    左线圈温度   [19] 右线圈温度
+ *   [20]    CAN 发送失败计数 (饱和 255)
+ *   [21]    反馈帧总数 (饱和 255)
+ *   [22]    BCC = XOR([0..21])
+ *   [23]    0x7D 帧尾
+ * ========================================================================== */
+
+#define TELEMETRY_MOTOR_HEAD   0x7Cu
+#define TELEMETRY_MOTOR_TAIL   0x7Du
+#define TELEMETRY_MOTOR_SIZE   24u
+#define TELEMETRY_MOTOR_VERSION 1u
+
+#define TELEMETRY_MOTOR_FLAG_L_ONLINE  0x01u
+#define TELEMETRY_MOTOR_FLAG_R_ONLINE  0x02u
+#define TELEMETRY_MOTOR_FLAG_L_ENABLE  0x04u
+#define TELEMETRY_MOTOR_FLAG_R_ENABLE  0x08u
+#define TELEMETRY_MOTOR_FLAG_CAN_FAIL  0x10u
+#define TELEMETRY_MOTOR_FLAG_PUSH      0x20u
+
+typedef struct
+{
+    uint8_t l_online;
+    uint8_t r_online;
+    uint8_t l_enabled;
+    uint8_t r_enabled;
+    uint8_t can_ok;
+    uint8_t push_mode;
+    float   target_omega[2];    /* rad/s */
+    float   actual_omega[2];    /* rad/s */
+    float   torque_nm[2];
+    uint8_t err[2];
+    uint8_t mos_temp[2];
+    uint8_t coil_temp[2];
+    uint8_t tx_fail;
+    uint8_t fb_count;
+} Telemetry_MotorData;
+
+/* 组电机状态帧到 frame (必须 >= TELEMETRY_MOTOR_SIZE 字节) */
+void Telemetry_BuildMotor(const Telemetry_MotorData *data, uint8_t *frame);
+
+/* 组帧并发送, 返回 BCC */
+uint8_t Telemetry_SendMotor(const Telemetry_MotorData *data);
+
+/* 最近一次发出的电机帧 (调试用) */
+const volatile uint8_t *Telemetry_LastMotorFrame(void);
+
 #endif

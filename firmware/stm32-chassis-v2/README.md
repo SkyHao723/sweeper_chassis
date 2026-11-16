@@ -19,18 +19,19 @@
 | IMU（ICM-42670-P） | PB6=SCL, PB7=SDA | **硬件 I2C1** 400 kHz，±4g / ±1000dps / 200 Hz | 屏幕第 4/5 行显示加速度(g)与角速度(°/s) |
 | 温湿度（AHT20） | PB8/PB9（与 OLED 共总线） | 软件 I2C，**非阻塞两步采样**（触发 → 80 ms 后取） | 屏幕第 6 行显示温度(°C)与湿度(%RH) |
 | 遥控手柄 | PB11=RX（USART3），PB10=TX 不用 | 115200 8N1，收 CH554G 转发的 **15 字节 HID 原始报告**，20 Hz 回发 19 字节 `0x79` 帧（§1.3） | 屏幕第 3 行 `RC X/Y/h`；`MODE_RC` 下左摇杆直接控速 |
+| 电机 CAN | PA12=TX, PA11=RX | **CAN 1 Mbps 标准帧**，达妙 DM-H65 速度模式（`0x200+ID` + float32 rad/s），20 Hz 下发 + 20 Hz 回发 24 字节 `0x7C` 帧（§1.4） | 屏幕第 2~5 行 `MOT/TGT/ACT/ERR`；`MODE_PUSH` 下电机失能可推行 |
 
-上电后屏幕应该是（第 1 行随模式变，第 3 行是遥控状态，第 4/5/6 行随传感器数据变）：
+上电后屏幕应该是（第 1 行随模式变，第 2~5 行是电机状态，第 6 行是传感器，第 7/8 行是计数）：
 
 ```
 TB01 CHASSIS V2
-CLK 72 MODE HOST
-IMU 0x68 AHT OK
-RC -- (no pad)
-a 0.025 0.021 1.024
-g 0.3 -0.5 0.1
-T 19.7C H 30.2%
-RX 0 RJ 0 RUN 000012
+CLK  72M MODE HOST
+MOT LOK E0   RLOK E0
+TGT  L 0.00  R 0.00
+ACT  L 0.00  R 0.00
+ERR 1/1 31/30C
+IMU0x68 AHT OK T19.7
+RX 0 RJ 0 RUN 12
 ```
 
 串口（115200）同时打印：
@@ -44,13 +45,18 @@ SYSCLK = 72 MHz
 OLED   = OK (SSD1306 @0x3C, soft I2C PB8/PB9)
 LED    = WS2812 on PB5, brightness 30 %
 KEY    = PA15: press to switch mode
-UART   = mode cmd: 7A 02 <mode> 00 00 00 <bcc> 7D
-UPLINK = telemetry 32B @20Hz (see telemetry.h)
+UART   = speed 7B 11B / mode 7A 02 <mode> / inject 78
+UPLINK = tel 32B + motor 24B + rc 19B, all @20Hz
+CAN    = 1Mbps PA12=TX PA11=RX, DM speed mode
+MOTOR  = left ID2/MST0x12, right ID1/MST0x11
 IMU    = ICM-42670-P on hardware I2C1 (PB6/PB7)
 AHT20  = on soft I2C (PB8/PB9), 500ms sample
+RC     = USART3 PB11 RX, 115200, 15B HID @500Hz
 
 [imu] addr=0x68 whoami=0x67 OK
 [aht20] OK
+[can] init=OK ctrl_mode=VELOCITY(3) enable sent, fb=0 tx_fail=0
+[motor] left=ID 2 / MST 0x12, right=ID 1 / MST 0x11, ramp VX 1.0/0.8 m/s^2
 [mode] power on = HOST
 ```
 
@@ -93,6 +99,9 @@ python tools/v2_mode.py COM15 rc --speed 200  # 切遥控后再发一条 200mm/s
 - `IMU 0x68` / `AHT OK` —— 两条 I2C 总线上都有应答（`IMU` 显示 `0x00` 或 `AHT ERR` 见 §4）。
 
 ### 1.2 上行遥测帧（32 字节，20 Hz）
+
+> 现在板上行有三路：**32 字节遥测帧 `0x7E`**（本节）、**24 字节电机状态帧 `0x7C`**（§1.4）、**19 字节遥控帧 `0x79`**（§1.3），
+> 都是 20 Hz，同一个 115200 串口（三路合计约 1.5 kB/s，占比 13%）。老解析器只看 `0x7E`/`0x7B`，不受影响。
 
 每 50 ms 从 USART1 发一帧。**大端 int16，和旧底盘的速度帧一致**，上位机可以复用解析代码。
 
@@ -233,6 +242,70 @@ python tools/v2_rcinject.py 0   # 保持 HOST 模式
 即：帧同步、15 字节布局、摇杆映射、按钮/十字键/扳机解码、`0x79` 上行与遥测里的 `v_cmd` 全部跑通；
 只差 CH554G 那颗 MCU 把字节真的送进来。
 
+### 1.4 电机控制（CAN 1 Mbps，达妙 DM-H65 速度模式）
+
+硬件：PA12=CAN_TX、PA11=CAN_RX，1 Mbps 标准帧，需 120 Ω 终端（板上/线束上各一个）。
+协议细节与**旧底盘（`firmware/stm32-chassis/`，fw-v8.0 现役）完全一致**，上位机不用改：
+
+| 方向 | 帧 ID | 内容 |
+|------|-------|------|
+| 下发速度 | `0x200 + CAN_ID` | DLC=4，`float32` 小端，单位 **rad/s** |
+| 使能 / 失能 / 清错 | `0x200 + CAN_ID` | `FF FF FF FF FF FF FF FC` / `…FD` / `…FB` |
+| 写参数（模式等） | `0x7FF` | `[ID_L, ID_H, 0x55, RID, uint32 小端]`，`RID 0x0A = CTRL_MODE`(3=速度) |
+| 反馈 | `MST_ID` | `D0=id|(ERR<<4)`；`D1..2` 位置 16 bit；`D3~D4 高 4` 速度 12 bit；`D4 低 4~D5` 扭矩 12 bit；`D6` MOS 温度；`D7` 线圈温度；位置/速度/扭矩都按 `PMAX 12.566 / VMAX 100 / TMAX 40` 双极性展开 |
+
+本固件的接口与标定宏（`user/motion.h`，改完重编译即可，不用动别的文件）：
+
+| 宏 | 默认 | 含义 |
+|----|------|------|
+| `MOTION_TRACK_WIDTH_MM` | **716** | 轮距 mm（洗地车 456、扫地车 716；**新底盘必须实测后改**） |
+| `MOTION_WHEEL_R_M` | 0.0855 | 轮半径 m（满电 171 mm 直径的新胎实测） |
+| `MOTION_DIR_LEFT` / `MOTION_DIR_RIGHT` | `+1` / `-1` | 电机正转 ↔ 车前进的符号（扫地车镜像安装；**洗地车两轮都 `-1`**） |
+| `MOTION_MAX_OMEGA_RAD_S` | 30.0 | 单轮 ω 硬限幅（30 rad/s ≈ 2.56 m/s） |
+| `MOTION_RAMP_VX_ACC/DEC` | 1.0 / 0.80 | 线速度斜坡 m/s²（与 `car_web` 里那套一致） |
+| `MOTION_RAMP_WZ_ACC/DEC` | 4.0 / 1.5 | 角速度斜坡 rad/s² |
+| `MOTION_PERIOD_MS` | 20 | 控制周期（= 50 Hz 下发） |
+
+控制链：模式选指令源（HOST=`0x7B` 速度帧 / RC=手柄左摇杆 / PUSH=0）→ 斜坡 `Ramp_Step` →
+逆解 `v_left = vx - wz*L/2`、`v_right = vx + wz*L/2` → `/R` → `ClampF(±30)` → `×DIR` → CAN 下发。
+**唯一急停入口**：任一电机反馈掉线（`CAN_DM_FB_TIMEOUT_MS 2000`）或 PUSH 模式 → 斜坡清零；
+命令本身**不超时**（与旧固件 fw-v8.0 的"命令锁存"语义一致：上位机不发新命令就一直按最后一条跑）。
+
+两种特殊行为：
+
+- **进 PUSH**：先发 0 速度再给两台发"失能"（`…FD`）。达妙失能 = 三相 50 % 占空比 = 不制动 → 车可自由推行。
+- **出 PUSH**：重新写 `CTRL_MODE=3` + 使能，并清斜坡（避免刚才推车的速度被当成指令）。
+
+电机状态帧 `0x7C`（24 字节，20 Hz，与 32 字节遥测帧并列）：
+
+| 字节 | 内容 |
+|------|------|
+| `[0]` | `0x7C` 帧头 |
+| `[1]` | flags：bit0 左在线 / bit1 右在线 / bit2 左使能 / bit3 右使能 / bit4 CAN 初始化失败 / bit5 PUSH 模式 |
+| `[2..3]` `[4..5]` | 左/右**目标** ω `int16` 大端，×100（rad/s） |
+| `[6..7]` `[8..9]` | 左/右**实际** ω，×100 |
+| `[10..11]` `[12..13]` | 左/右扭矩，×100（Nm） |
+| `[14]` `[15]` | 左/右 ERR（1=使能正常） |
+| `[16]` `[17]` | 左/右 MOS 温度 ℃ |
+| `[18]` `[19]` | 左/右线圈温度 ℃ |
+| `[20]` | CAN 发送失败累计（8 bit 回绕） |
+| `[21]` | 反馈帧累计（8 bit 回绕） |
+| `[22]` | BCC = XOR([0..21]) |
+| `[23]` | `0x7D` 帧尾 |
+
+```powershell
+# 串口实时看三种上行帧（电机行每秒 1 行）
+python tools/v2_monitor.py --port COM18 --seconds 10
+# 网页面板（含电机卡片）
+python tools/v2_web.py --port COM18 --web-port 8010
+```
+
+排查要点：
+
+- 屏幕第 2 行 `MOT LOK/RLOK`（离线）→ CAN 线/终端电阻/驱动器没上电；`E0` 表示未使能（`ERR` 不是 1）。
+- `tx_fail` 一直涨 → 总线上没人应答（ID 错、波特率不对、CANH/CANL 接反）。
+- 车往反方向走 → 改 `MOTION_DIR_LEFT/RIGHT`；转向角度不对 → 查 `MOTION_TRACK_WIDTH_MM`。
+
 
 ---
 
@@ -249,7 +322,7 @@ $p = Start-Process -FilePath $uv -ArgumentList @('-b','-r',$proj,'-t','chassis-v
 ```
 
 产物：`Objects/chassis-v2/chassis-v2.hex`
-（hex 36583 B MD5 `AE6639F1EA40FAF102D09AF2B5E24F43`；镜像 12988 B MD5 `8C3CC824576770B482ED6C30A19CF478`；Code 12308 B / RO 556 B / RW 124 B / ZI 2004 B）。
+（hex 54297 B MD5 `3C0687EAD7F4F118CF8C3F98B69EEDEB`；镜像 19284 B MD5 `D99B7828F1560BB8D925A7D535904819`；Code 18558 B / RO 558 B / RW 168 B / ZI 2312 B）。
 
 **推荐用脚本烧（会自己回读校验，并处理 NRST 没接的问题）**：
 
@@ -354,6 +427,13 @@ WS2812 的 VIH 约 `0.7 × VDD`。若灯珠由 5V（USB VBUS）供电，VIH ≈ 
 PB2 引到了 CN6 排针。复位瞬间 PB2 被拉高会从**内置 SRAM** 启动（表现为"程序不跑"）。
 外接模块时别用 PB2 做"上电即高"的输出，或在 PB2 上加 10k 下拉。
 
+### 3.6 CAN 必须关自动重传（`CAN_NART`）
+
+达妙驱动器掉电/掉线时，如果没有关自动重传，CAN 外设会把失败的邮箱**一直重发**，把 3 个发送邮箱占满，
+结果是**在线的那台电机也收不到速度帧**（表现为"一台正常、另一台连带不动"）。
+所以 `CAN_DM_Init()` 里固定 `CAN_InitStructure.CAN_NART = ENABLE`（只发一次，失败累计到 `tx_fail`），
+再配 `CAN_ABOM = ENABLE`（总线关闭自动恢复）。这一点与旧固件 fw-v8.0 完全一致。
+
 ---
 
 ## 4. 排错（屏 / 灯 / 按键不工作）
@@ -378,6 +458,11 @@ PB2 引到了 CN6 排针。复位瞬间 PB2 被拉高会从**内置 SRAM** 启�
 | 温湿度一直是 0 / 一直 `AHT ERR` | **先看是不是读回全 `0xFF`**（§3.1.1）——那是 R/W 位没置 1 的典型症状，不是传感器坏 |
 | IMU 数值不动 / 全是 0 | 是不是没等陀螺稳定（固件初始化后等 60 ms）；`PWR_MGMT0` 是否写成 `0x0F`；`I2C1` 是否被重复初始化 |
 | `acc Z` 不是 ±1g | 模块贴装方向不同（Z 轴朝桌面还是朝上），不是故障；拿重力当场标定 |
+| 屏幕第 2 行 `MOT --`（两轮都离线） | CAN 线未接/CANH-CANL 接反/没上电/缺 120 Ω 终端；先看 `can_dm.c` 的 `CanDm_Init()` 是否返回 1，再看 `[can] init=` 那行横幅 |
+| 电机在线但 `E0`（未使能） | 驱动器 ERR 不是 1：上电顺序/欠压/超压/过温；`0x7C` 帧 `[14]/[15]` 就是 ERR 码（1=使能正常） |
+| 一直 `tx_fail` 涨 | 总线上没人 ACK：波特率不是 1 Mbps、电机 CAN_ID 不对（左 2/右 1）、驱动器没使能或没上电 |
+| 下发速度但车不动、扭矩 ~0 | 命令是否进了 HOST 模式（RC/PUSH 模式下速度帧被拒，看屏幕 `RJ` 是否在涨）；CAN 帧是否真发出去（`0x7C` 的 `tx_fail`） |
+| 车走反了 | 改 `user/motion.h` 的 `MOTION_DIR_LEFT/RIGHT`（扫地车 +1/−1，洗地车两轮都 −1）；**别改 CAN 驱动层** |
 
 用 DAPLink 直接读寄存器也很好使（GPIOB 基址 `0x40010C00`）：
 
@@ -399,7 +484,8 @@ stm32-chassis-v2/
 │   ├── board.c / board.h      板级：DWT 延时、关 JTAG、未用脚驻留、USART1(收发/发二进制)、按键
 │   ├── mode.c / mode.h        工作模式状态机（HOST / RC / PUSH）
 │   ├── proto.c / proto.h      上位机串口协议（0x7B 速度帧 / 0x7A 功能帧，切模式）
-│   ├── telemetry.c / .h       32 字节上行遥测帧（模式/指令/IMU/温湿度/计数）
+│   ├── telemetry.c / .h       32 字节遥测帧 + 24 字节电机状态帧（0x7C）
+│   ├── motion.c / motion.h    运动控制：模式选源 → 斜坡 → 逆解 → CAN 下发（§1.4 的标定宏都在这里）
 │   ├── rc.c / rc.h            遥控手柄：USART3 收 CH554G 转发的 15 字节 HID 帧，映射到 vx/wz，20Hz 回发 0x79 帧
 │   ├── stm32f10x_conf.h       标准外设库裁剪
 │   └── stm32f10x_it.c/h       中断向量（USART3_IRQHandler 在 rc.c 里）
@@ -408,6 +494,7 @@ stm32-chassis-v2/
 │   ├── ssd1306.c / .h         SSD1306 驱动（软件 I2C + 5x7 字库 + 页寻址）
 │   ├── softi2c.c / .h         PB8/PB9 软件 I2C 主机（OLED + AHT20 共用）
 │   ├── icm42670.c / .h        ICM-42670-P 六轴 IMU（硬件 I2C1，±4g/±1000dps/200Hz）
+│   ├── can_dm.c / .h          达妙 DM-H65 CAN 驱动（1Mbps 标准帧，速度帧/使能/反馈解码）
 │   └── aht20.c / .h           AHT20 温湿度（软件 I2C，非阻塞 触发→80ms 后取）
 ├── sys/Delay.c / .h           SysTick 微秒/毫秒延时（沿用旧工程）
 ├── start/                     CMSIS + 启动文件（startup_stm32f10x_md.s）
@@ -417,7 +504,7 @@ stm32-chassis-v2/
 工程文件由脚本从旧工程生成（`tools/gen_v2_project.py`）：只改 target 名、输出目录、宏定义
 和 user/hardware 两个文件组，编译选项与调试器配置沿用旧工程。**新增 .c 文件后要在这个脚本里登记并重跑。**
 
-当前体积：**Code 12308 B / RO 556 B / RW 124 B / ZI 2004 B**（64 KB Flash，余量充足）。
+当前体积：**Code 18558 B / RO 558 B / RW 168 B / ZI 2312 B**（64 KB Flash，余量充足）。
 
 ---
 
@@ -425,14 +512,17 @@ stm32-chassis-v2/
 
 已完成：点亮 OLED / RGB / 按键 → 亮度可调 → **三种工作模式（HOST / RC / PUSH，按键 + 串口命令切换）**
 → **IMU（ICM-42670-P，硬件 I2C1）读到真实加速度/角速度** → **AHT20 读到真实温湿度** → **20 Hz 32 字节上行遥测帧**
-→ **CH554G 手柄链路（USART3 收 15 字节 HID，RC 模式摇杆控速，20 Hz 回发 0x79 帧，另带 0x78 调试注入帧）**。
+→ **CH554G 手柄链路（USART3 收 15 字节 HID，RC 模式摇杆控速，20 Hz 回发 0x79 帧，另带 0x78 调试注入帧）**
+→ **CAN 电机控制（从旧固件 fw-v8.0 移植：达妙速度模式 + 反馈解码 + 斜坡 + 逆解 + PUSH 失能可推行 + 0x7C 状态帧）**。
 
-1. **CH554G 侧固件**：USB 主机读接收器 15 字节报告 → 串口 115200 原样转发（见 §1.3 的三条约定）
-2. **CAN**：PA11/PA12 + TJA1050，1 Mbps 标准帧，从旧固件搬达妙电机协议（速度帧 + 反馈解析）
-3. **运动控制**：速度指令已经在收（`Proto_GetHostCmd()` 拿 vx/wz），接上电机后按模式分发：
-   HOST 用上位机命令、RC 用遥控输入、PUSH 电机释放（达妙失能不制动，语义天然吻合）
-4. **IMU 闭环/姿态**：现在只给原始数据，后面要做倾角/角速度零偏标定再谈闭环
-5. **回退到旧协议**：旧固件的 24 B 遥测帧 / 44 B 诊断帧可以并行发，car_web 不用改
+1. **实车标定**：`MOTION_TRACK_WIDTH_MM`（默认 716）、`MOTION_DIR_LEFT/RIGHT`（默认 +1/−1），
+   必要时改 `MOTION_MAX_OMEGA_RAD_S`；标定宏都在 `user/motion.h`，方法见 §1.4
+2. **CH554G 侧固件**：USB 主机读接收器 15 字节报告 → 串口 115200 原样转发（见 §1.3 的三条约定；
+   固件源码已写好放在 `firmware/ch554-gamepad/`，但现场一直没有输出，排查记录见那里的 README）
+3. **IMU 闭环/姿态**：现在只给原始数据，后面要做倾角/角速度零偏标定再谈闭环
+4. **回退到旧协议**：旧固件的 24 B 遥测帧 / 44 B 诊断帧可以并行发，car_web 不用改
+5. **速度环抖动**：旧底盘实测阶跃过冲 33~45 %、~4 Hz 振铃，根因参数已读出
+   （`KP_ASR=0.02`、`KI_ASR=0`、`TIMEOUT=0`、`ACC/DEC=±0.1 Krad/s²`），是否调驱动器待定
 
 旧固件可参考：`firmware/stm32-chassis/user/main.c` 的 CAN 收发与达妙协议；
 `firmware/stm32-chassis/hardware/YbImu.c` 是老的 YbImu（不是 ICM-42670-P），只能参考写法。

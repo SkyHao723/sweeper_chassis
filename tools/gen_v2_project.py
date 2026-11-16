@@ -67,6 +67,8 @@ USER_GROUP = group("user", [
     ("proto.h", 5, ".\\user\\proto.h"),
     ("telemetry.c", 1, ".\\user\\telemetry.c"),
     ("telemetry.h", 5, ".\\user\\telemetry.h"),
+    ("motion.c", 1, ".\\user\\motion.c"),
+    ("motion.h", 5, ".\\user\\motion.h"),
     ("rc.c", 1, ".\\user\\rc.c"),
     ("rc.h", 5, ".\\user\\rc.h"),
     ("stm32f10x_conf.h", 5, ".\\user\\stm32f10x_conf.h"),
@@ -85,6 +87,8 @@ HW_GROUP = group("hardware", [
     ("icm42670.h", 5, ".\\hardware\\icm42670.h"),
     ("aht20.c", 1, ".\\hardware\\aht20.c"),
     ("aht20.h", 5, ".\\hardware\\aht20.h"),
+    ("can_dm.c", 1, ".\\hardware\\can_dm.c"),
+    ("can_dm.h", 5, ".\\hardware\\can_dm.h"),
 ])
 
 pat_user = re.compile(r"<Group>\s*<GroupName>user</GroupName>.*?</Group>", re.S)

@@ -465,6 +465,16 @@
               <FilePath>.\user\telemetry.h</FilePath>
             </File>
             <File>
+              <FileName>motion.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>.\user\motion.c</FilePath>
+            </File>
+            <File>
+              <FileName>motion.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>.\user\motion.h</FilePath>
+            </File>
+            <File>
               <FileName>rc.c</FileName>
               <FileType>1</FileType>
               <FilePath>.\user\rc.c</FilePath>
@@ -543,6 +553,16 @@
               <FileName>aht20.h</FileName>
               <FileType>5</FileType>
               <FilePath>.\hardware\aht20.h</FilePath>
+            </File>
+            <File>
+              <FileName>can_dm.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>.\hardware\can_dm.c</FilePath>
+            </File>
+            <File>
+              <FileName>can_dm.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>.\hardware\can_dm.h</FilePath>
             </File>
           </Files>
         </Group>

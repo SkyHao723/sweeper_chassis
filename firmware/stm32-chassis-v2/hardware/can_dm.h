@@ -1,0 +1,100 @@
+#ifndef __CAN_DM_H
+#define __CAN_DM_H
+
+#include "stm32f10x.h"
+
+/**
+  ******************************************************************************
+  * @file    can_dm.h
+  * @brief   达妙 DM 轮毂电机 CAN 驱动 (从旧底盘固件 firmware/stm32-chassis 移植)
+  *
+  * 硬件: CAN1 @ 1 Mbps, PA12 = CAN_TX, PA11 = CAN_RX, TJA1050 收发器。
+  *       达妙 DM 的控制帧/反馈帧都是 11 位标准帧。
+  *
+  * 协议要点 (见 DM-H65 说明书):
+  *   使能/失能/清错: 控制帧 ID 0x200+CAN_ID, 8 字节 FFx7 + 命令字
+  *                   0xFC 使能 / 0xFD 失能 / 0xFB 清错
+  *   速度模式控制:   控制帧 ID 0x200+CAN_ID, 4 字节 float32 小端, 单位 rad/s
+  *   参数写:         0x7FF, [idL, idH, 0x55, RID, uint32 小端 x4]
+  *   参数读:         0x7FF, [idL, idH, 0x33, RID, 0,0,0,0]
+  *                   ★ 回帧走电机的 MST_ID (实测), 不是 0x7FF
+  *   反馈帧:         MST_ID, 8 字节:
+  *                   D0 = can_id | (ERR << 4)
+  *                   D1..D2 = POS 16bit 大端
+  *                   D3..D4高4位 = VEL 12bit
+  *                   D4低4位..D5 = T 12bit
+  *                   D6 = MOS 温度, D7 = 线圈温度
+  *
+  * ★ 电机编号与实物的对应 (实测, 与旧底盘固件一致, 别按丝印猜):
+  *     左轮 = CAN_ID 2 / MST_ID 0x12     右轮 = CAN_ID 1 / MST_ID 0x11
+  *   达妙出厂默认 1 号板是"右轮", 这里做了交换, 所以 CAN_DM_LEFT_* 是 2。
+  *
+  * ★ 失能不制动: 达妙失能后三相输出关断, 转子自由滑行。所以"停车"必须
+  *   发速度 0 (闭环刹住), 只有 PUSH(推行)模式才主动失能让车能推。
+  ******************************************************************************
+  */
+
+#define CAN_DM_MOTOR_COUNT   2u
+
+/* 索引 0 = 左轮, 1 = 右轮 */
+#define CAN_DM_LEFT_CAN_ID   2u
+#define CAN_DM_LEFT_MST_ID   0x12u
+#define CAN_DM_RIGHT_CAN_ID  1u
+#define CAN_DM_RIGHT_MST_ID  0x11u
+
+/* 反馈超时: 超过这么久没收到某台电机的反馈就判离线, 目标清零 */
+#define CAN_DM_FB_TIMEOUT_MS 2000u
+
+/* 反馈解码量程 (手册默认值, 实测驱动器 0x15/0x16/0x17 就是这三个数) */
+#define CAN_DM_PMAX          12.566f
+#define CAN_DM_VMAX          100.0f
+#define CAN_DM_TMAX          40.0f
+
+/* 寄存器与命令字 */
+#define CAN_DM_PARAM_ID      0x7FFu
+#define CAN_DM_RID_CTRL_MODE 0x0Au
+#define CAN_DM_MODE_VELOCITY 3u
+#define CAN_DM_CMD_ENABLE    0xFCu
+#define CAN_DM_CMD_DISABLE   0xFDu
+#define CAN_DM_CMD_CLEAR_ERR 0xFBu
+
+typedef struct
+{
+    float   pos_rad;      /* 位置 rad */
+    float   vel_rad_s;    /* 实际速度 rad/s (驱动器原始方向, 未乘安装系数) */
+    float   tq_nm;        /* 实际扭矩 Nm */
+    uint8_t err;          /* 4 bit 错误码: 0=失能 1=使能, 其它=故障 */
+    uint8_t mos_temp;     /* MOS 温度 ℃ */
+    uint8_t coil_temp;    /* 线圈温度 ℃ */
+} CanDm_State;
+
+/* 初始化 CAN1 (1 Mbps)。返回 1 = 成功, 0 = 失败 (失败也允许继续跑, 只是发不出去) */
+uint8_t CanDm_Init(void);
+
+/* 每圈调用: 排空接收 FIFO, 解码反馈, 更新在线状态。now_ms 由主循环传入 */
+void CanDm_Poll(uint32_t now_ms);
+
+/* 下发速度 (rad/s, 驱动器方向)。index: 0=左 1=右 */
+void CanDm_SendSpeed(uint8_t index, float rad_s);
+
+/* 使能 / 失能 / 清错 */
+void CanDm_SendEnable(uint8_t index);
+void CanDm_SendDisable(uint8_t index);
+void CanDm_SendClearErr(uint8_t index);
+
+/* 写一个 uint32 寄存器; float 寄存器请先自己转成位型 */
+void CanDm_ParamWrite(uint8_t index, uint8_t rid, uint32_t value);
+
+/* 启动序列: 写 CTRL_MODE=3 (速度模式) + 使能, 各试 3 次 (阻塞约 180 ms) */
+void CanDm_Startup(void);
+
+/* 状态查询 */
+const CanDm_State *CanDm_GetState(uint8_t index);
+uint8_t  CanDm_Online(uint8_t index);         /* 1 = 反馈在 CAN_DM_FB_TIMEOUT_MS 内 */
+uint8_t  CanDm_Enabled(uint8_t index);        /* 1 = 反馈里 ERR == 1 (已使能) */
+uint32_t CanDm_FbAgeMs(uint8_t index, uint32_t now_ms);
+uint8_t  CanDm_InitOk(void);
+uint8_t  CanDm_TxFailCount(void);             /* CAN 发送失败计数 (饱和 255) */
+uint8_t  CanDm_FbCount(void);                 /* 收到的反馈帧总数 (饱和 255) */
+
+#endif

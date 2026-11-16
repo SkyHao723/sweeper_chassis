@@ -159,6 +159,57 @@ def format_rc(info):
                info["hat_name"], "+".join(info["button_names"]) or "-"))
 
 
+# ----------------------------- 电机上行帧 (0x7C, 24 字节) -----------------------------
+
+MOTOR_HEAD = 0x7C
+MOTOR_SIZE = 24
+
+
+def decode_motor(frame):
+    """24 字节: 7C | flags | tgt L/R | act L/R | tq L/R | err L/R | MOS L/R | coil L/R | tx | fb | BCC | 7D
+
+    所有 omega 与扭矩都是 int16 大端, 放大 100 倍。
+    """
+    if len(frame) != MOTOR_SIZE:
+        return None
+    if frame[0] != MOTOR_HEAD or frame[23] != TAIL:
+        return None
+    if xor_bcc(frame[:22]) != frame[22]:
+        return None
+    flags = frame[1]
+    return {
+        "flags": flags,
+        "l_online": bool(flags & 0x01),
+        "r_online": bool(flags & 0x02),
+        "l_enabled": bool(flags & 0x04),
+        "r_enabled": bool(flags & 0x08),
+        "can_fail": bool(flags & 0x10),
+        "push_mode": bool(flags & 0x20),
+        "target_omega": [i16(frame, 2) / 100.0, i16(frame, 4) / 100.0],
+        "actual_omega": [i16(frame, 6) / 100.0, i16(frame, 8) / 100.0],
+        "torque": [i16(frame, 10) / 100.0, i16(frame, 12) / 100.0],
+        "err": [frame[14], frame[15]],
+        "mos_temp": [frame[16], frame[17]],
+        "coil_temp": [frame[18], frame[19]],
+        "tx_fail": frame[20],
+        "fb_count": frame[21],
+        "raw": bytes(frame).hex(),
+    }
+
+
+def format_motor(info):
+    return ("[mot] L %s%s tgt=%6.2f act=%6.2f tq=%6.2f err=%d %dC | "
+            "R %s%s tgt=%6.2f act=%6.2f tq=%6.2f err=%d %dC | txfail=%d fb=%d%s"
+            % ("on" if info["l_online"] else "--", "E" if info["l_enabled"] else "-",
+               info["target_omega"][0], info["actual_omega"][0], info["torque"][0],
+               info["err"][0], info["mos_temp"][0],
+               "on" if info["r_online"] else "--", "E" if info["r_enabled"] else "-",
+               info["target_omega"][1], info["actual_omega"][1], info["torque"][1],
+               info["err"][1], info["mos_temp"][1],
+               info["tx_fail"], info["fb_count"],
+               " PUSH" if info["push_mode"] else ""))
+
+
 # ----------------------------- 串口实时 -----------------------------
 
 
@@ -172,8 +223,10 @@ def run_serial(port, baud, seconds):
     buffer = bytearray()
     frames = 0
     rc_frames = 0
+    motor_frames = 0
     bad = 0
     last_rc = None
+    last_motor_print = 0.0
 
     with serial.Serial(port, baud, timeout=0.2) as link:
         print("串口 %s @%d, 按 Ctrl-C 结束" % (port, baud))
@@ -184,7 +237,7 @@ def run_serial(port, baud, seconds):
             if chunk:
                 buffer.extend(chunk)
 
-            # 两种帧都要认: 0x7E 遥测(32B) / 0x79 遥控(19B)
+            # 三种帧都要认: 0x7E 遥测(32B) / 0x7C 电机(24B) / 0x79 遥控(19B)
             while True:
                 if not buffer:
                     break
@@ -192,6 +245,9 @@ def run_serial(port, baud, seconds):
                 if head == HEAD:
                     need = FRAME_SIZE
                     decoder = decode
+                elif head == MOTOR_HEAD:
+                    need = MOTOR_SIZE
+                    decoder = decode_motor
                 elif head == RC_HEAD:
                     need = RC_SIZE
                     decoder = decode_rc
@@ -211,6 +267,13 @@ def run_serial(port, baud, seconds):
                 if head == HEAD:
                     frames += 1
                     print("[%6.2fs] %s" % (time.time() % 1000, format_line(info)))
+                elif head == MOTOR_HEAD:
+                    motor_frames += 1
+                    now = time.time()
+                    # 20Hz 太密, 每秒打一行就够看趋势
+                    if (now - last_motor_print) >= 1.0:
+                        last_motor_print = now
+                        print("[%6.2fs] %s" % (now % 1000, format_motor(info)))
                 else:
                     rc_frames += 1
                     line = format_rc(info)
@@ -219,7 +282,8 @@ def run_serial(port, baud, seconds):
                         print("[%6.2fs] %s" % (time.time() % 1000, line))
 
     print("")
-    print("共 %d 帧遥测, %d 帧遥控, 丢弃 %d 字节组" % (frames, rc_frames, bad))
+    print("共 %d 帧遥测, %d 帧电机, %d 帧遥控, 丢弃 %d 字节组"
+          % (frames, motor_frames, rc_frames, bad))
     return 0
 
 

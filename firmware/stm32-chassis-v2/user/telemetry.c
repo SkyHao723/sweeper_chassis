@@ -107,3 +107,107 @@ uint16_t Telemetry_SentCount(void)
 {
     return s_sent;
 }
+
+/* ============================ 电机状态帧 (0x7C) ============================ */
+
+static volatile uint8_t s_last_motor_frame[TELEMETRY_MOTOR_SIZE];
+
+static void PutI16(uint8_t *frame, uint8_t offset, int16_t value)
+{
+    PutU16(frame, offset, (uint16_t)value);
+}
+
+static int16_t Scale100(float value)
+{
+    float scaled = value * 100.0f;
+
+    if (scaled > 32767.0f)
+    {
+        scaled = 32767.0f;
+    }
+    if (scaled < -32768.0f)
+    {
+        scaled = -32768.0f;
+    }
+    return (int16_t)scaled;
+}
+
+void Telemetry_BuildMotor(const Telemetry_MotorData *data, uint8_t *frame)
+{
+    uint8_t flags = 0;
+    uint8_t index;
+
+    if ((data == 0) || (frame == 0))
+    {
+        return;
+    }
+
+    for (index = 0; index < TELEMETRY_MOTOR_SIZE; index++)
+    {
+        frame[index] = 0;
+    }
+
+    if (data->l_online != 0u)
+    {
+        flags |= TELEMETRY_MOTOR_FLAG_L_ONLINE;
+    }
+    if (data->r_online != 0u)
+    {
+        flags |= TELEMETRY_MOTOR_FLAG_R_ONLINE;
+    }
+    if (data->l_enabled != 0u)
+    {
+        flags |= TELEMETRY_MOTOR_FLAG_L_ENABLE;
+    }
+    if (data->r_enabled != 0u)
+    {
+        flags |= TELEMETRY_MOTOR_FLAG_R_ENABLE;
+    }
+    if (data->can_ok == 0u)
+    {
+        flags |= TELEMETRY_MOTOR_FLAG_CAN_FAIL;
+    }
+    if (data->push_mode != 0u)
+    {
+        flags |= TELEMETRY_MOTOR_FLAG_PUSH;
+    }
+
+    frame[0] = TELEMETRY_MOTOR_HEAD;
+    frame[1] = flags;
+    PutI16(frame, 2, Scale100(data->target_omega[0]));
+    PutI16(frame, 4, Scale100(data->target_omega[1]));
+    PutI16(frame, 6, Scale100(data->actual_omega[0]));
+    PutI16(frame, 8, Scale100(data->actual_omega[1]));
+    PutI16(frame, 10, Scale100(data->torque_nm[0]));
+    PutI16(frame, 12, Scale100(data->torque_nm[1]));
+    frame[14] = data->err[0];
+    frame[15] = data->err[1];
+    frame[16] = data->mos_temp[0];
+    frame[17] = data->mos_temp[1];
+    frame[18] = data->coil_temp[0];
+    frame[19] = data->coil_temp[1];
+    frame[20] = data->tx_fail;
+    frame[21] = data->fb_count;
+    frame[22] = Xor(frame, 22u);
+    frame[23] = TELEMETRY_MOTOR_TAIL;
+}
+
+uint8_t Telemetry_SendMotor(const Telemetry_MotorData *data)
+{
+    uint8_t frame[TELEMETRY_MOTOR_SIZE];
+    uint8_t index;
+
+    Telemetry_BuildMotor(data, frame);
+    for (index = 0; index < TELEMETRY_MOTOR_SIZE; index++)
+    {
+        s_last_motor_frame[index] = frame[index];
+    }
+    Board_UartSendBytes(frame, (uint16_t)TELEMETRY_MOTOR_SIZE);
+
+    return frame[22];
+}
+
+const volatile uint8_t *Telemetry_LastMotorFrame(void)
+{
+    return s_last_motor_frame;
+}
