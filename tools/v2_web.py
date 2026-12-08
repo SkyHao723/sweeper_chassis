@@ -29,6 +29,9 @@ import v2_monitor as mon
 MODE_NAMES = mon.MODE_NAMES
 MODE_LED = {0: "#2b6cff", 1: "#20c060", 2: "#ff8a00"}   # 与板上 LED 颜色一致: 蓝/绿/橙
 
+# 死人开关: 网页每 100 ms 发一次速度指令; 超过这个时间没收到就自动发 0
+CMD_TIMEOUT_S = 0.60
+
 
 # ----------------------------- 串口 & 帧解析 -----------------------------
 
@@ -55,12 +58,55 @@ class BoardLink:
         self.started = time.time()
         self.error = ""
 
+        # ---- 死人开关 (dead-man switch) ----
+        # 固件是"命令锁存"语义: 发一条速度就一直跑。所以这里必须兜底:
+        # 上位机每隔 CMD_KEEPALIVE_S 内必须再发一次指令, 否则服务端自动发 0。
+        self.cmd = (0, 0)              # 最近一次下发的速度指令 (mm/s, mrad/s)
+        self.cmd_ts = 0.0              # 最近一次收到指令的时间
+        self.cmd_source = "-"
+        self.auto_stops = 0            # 自动停车次数
+        self.last_auto_stop = ""
+
         self._tel_hist = []            # (时间, 累计帧数) 用来算帧率
 
-    # ---- 打开串口并起读线程 ----
+    # ---- 打开串口, 起读线程 + 看门狗线程 ----
     def start(self):
         self.ser = serial.Serial(self.port, self.baud, timeout=0.05)
         threading.Thread(target=self._reader, daemon=True).start()
+        threading.Thread(target=self._watchdog, daemon=True).start()
+
+    # ---- 指令 ----
+    def set_cmd(self, vx_mm_s, wz_mrad_s=0, source="web"):
+        """记下指令并下发; 看门狗据此判断"上位机还活着"。"""
+        ok = self.send(self.frame_speed(vx_mm_s, wz_mrad_s))
+        with self.lock:
+            self.cmd = (int(vx_mm_s), int(wz_mrad_s))
+            self.cmd_ts = time.time()
+            self.cmd_source = source
+        return ok
+
+    def stop_cmd(self, reason="stop"):
+        ok = self.send(self.frame_speed(0, 0))
+        with self.lock:
+            self.cmd = (0, 0)
+            self.cmd_ts = time.time()
+            self.cmd_source = reason
+            self.auto_stops += 1
+            self.last_auto_stop = reason
+        return ok
+
+    def _watchdog(self):
+        """超过 CMD_TIMEOUT_S 没收到新指令 -> 自动发 0 停车。"""
+        while not self.stop_evt.is_set():
+            time.sleep(0.05)
+            with self.lock:
+                vx, wz = self.cmd
+                age = time.time() - self.cmd_ts
+                need_stop = (vx != 0 or wz != 0) and age > CMD_TIMEOUT_S
+            if need_stop:
+                self.stop_cmd("watchdog %.1fs 没收到指令" % age)
+                with self.lock:
+                    self.error = ""   # 只是自动停, 不是串口错误
 
     def _reader(self):
         while not self.stop_evt.is_set():
@@ -184,6 +230,15 @@ class BoardLink:
                     "rc_age_s": None if age_rc is None else round(age_rc, 2),
                     "error": self.error,
                 },
+                "cmd": {
+                    "vx_mm_s": self.cmd[0],
+                    "wz_mrad_s": self.cmd[1],
+                    "age_s": round(time.time() - self.cmd_ts, 2) if self.cmd_ts else None,
+                    "source": self.cmd_source,
+                    "auto_stops": self.auto_stops,
+                    "last_auto_stop": self.last_auto_stop,
+                    "timeout_s": CMD_TIMEOUT_S,
+                },
                 "mode_names": MODE_NAMES,
                 "mode_led": MODE_LED,
             }
@@ -220,6 +275,11 @@ button{background:#1f2731;color:var(--fg);border:1px solid var(--line);border-ra
 button:hover{background:#27313d}
 button.on{background:#2b6cff;border-color:#2b6cff}
 button.stop{background:#8c1d1d;border-color:#a52a2a}
+button.hold{width:100%;padding:16px 8px;font-size:16px;touch-action:none;user-select:none}
+button.hold.on{background:#1f6b3a;border-color:#2ea55c}
+.pad{display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;margin-bottom:6px}
+.pad button{margin:0}
+input[type=range]{vertical-align:middle;accent-color:#2b6cff}
 small{color:var(--dim)}
 .grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;text-align:center}
 .grid3 div{background:#0b0e12;border-radius:8px;padding:8px 4px}
@@ -297,7 +357,11 @@ small{color:var(--dim)}
   </div>
 
   <div class="card">
-    <h2>控制</h2>
+    <h2>遥控（按住才走 · 松手自动停）</h2>
+    <div class="row"><span class="k">指令</span><span class="v" id="cmdtxt">0 / 0</span></div>
+    <div class="row"><span class="k">指令年龄</span><span class="v" id="cmdage">--</span></div>
+    <div class="row"><span class="k">看门狗自动停</span><span class="v" id="wdstop">0 次</span></div>
+    <div style="height:8px"></div>
     <div>
       <button data-mode="0" class="modebtn">HOST（上位机）</button>
       <button data-mode="1" class="modebtn">RC（遥控）</button>
@@ -305,19 +369,27 @@ small{color:var(--dim)}
     </div>
     <div style="height:8px"></div>
     <div>
-      <button data-speed="100">前进 0.10 m/s</button>
-      <button data-speed="200">前进 0.20 m/s</button>
-      <button data-speed="500">前进 0.50 m/s</button>
+      <span class="k">最大速度</span>
+      <input type="range" id="spd" min="50" max="500" step="10" value="150" style="width:60%">
+      <span class="v" id="spdv">0.15 m/s</span>
     </div>
-    <div>
-      <button data-speed="-100">后退 0.10 m/s</button>
-      <button data-turn="-300">右转</button>
-      <button data-turn="300">左转</button>
-    </div>
-    <div style="height:6px"></div>
-    <button class="stop" id="stopbtn">停车（vx=0, wz=0）</button>
     <div style="height:8px"></div>
-    <small>PUSH 模式会拒收速度指令；切回 HOST 才能动。</small>
+    <div class="pad">
+      <button class="hold" data-hold="f">▲ 前进</button>
+    </div>
+    <div class="pad">
+      <button class="hold" data-hold="l">◀ 左转</button>
+      <button class="stop" id="stopbtn">停车</button>
+      <button class="hold" data-hold="r">右转 ▶</button>
+    </div>
+    <div class="pad">
+      <button class="hold" data-hold="b">▼ 后退</button>
+    </div>
+    <div style="height:8px"></div>
+    <small>
+      按住方向按钮（或键盘 <b>W/A/S/D</b>、方向键）才走，松开或断网 <b>0.6 s 内自动停车</b>。<br>
+      PUSH 模式会拒收速度指令；切回 HOST 才能动。
+    </small>
   </div>
 </div>
 
@@ -410,6 +482,14 @@ async function tick() {
     setText("ml", "还没收到 0x7C 帧");
   }
 
+  if (s.cmd) {
+    setText("cmdtxt", s.cmd.vx_mm_s + " mm/s / " + s.cmd.wz_mrad_s + " mrad/s  (" + s.cmd.source + ")");
+    setText("cmdage", (s.cmd.age_s === null ? "--" : s.cmd.age_s + " s") +
+      " / 超时 " + s.cmd.timeout_s + " s");
+    setText("wdstop", s.cmd.auto_stops + " 次" +
+      (s.cmd.last_auto_stop ? "  ·  最近: " + s.cmd.last_auto_stop : ""));
+  }
+
   setText("lport", s.port);
   setText("lhz", L.telemetry_hz + " Hz");
   setText("lcount", String(L.telemetry_frames));
@@ -426,9 +506,90 @@ async function post(url, body) {
 }
 
 document.querySelectorAll(".modebtn").forEach(b => b.onclick = () => post("/api/mode", {mode: Number(b.dataset.mode)}));
-document.querySelectorAll("[data-speed]").forEach(b => b.onclick = () => post("/api/cmd", {vx: Number(b.dataset.speed), wz: 0}));
-document.querySelectorAll("[data-turn]").forEach(b => b.onclick = () => post("/api/cmd", {vx: 0, wz: Number(b.dataset.turn)}));
-document.getElementById("stopbtn").onclick = () => post("/api/stop");
+
+// ---------------- 按住式遥控 + 死人开关 ----------------
+// 设计: 只要还按着(按钮/键盘), 每 100 ms 重发一次指令 -> 服务端看门狗续命;
+//       松手立刻发 0; 万一浏览器崩了/断网, 服务端 0.6 s 后自己发 0。
+const held = new Set();      // 'f' 前 / 'b' 后 / 'l' 左 / 'r' 右
+let lastSent = {vx: 0, wz: 0};
+const KEYMAP = {
+  "w": "f", "W": "f", "ArrowUp": "f",
+  "s": "b", "S": "b", "ArrowDown": "b",
+  "a": "l", "A": "l", "ArrowLeft": "l",
+  "d": "r", "D": "r", "ArrowRight": "r",
+};
+
+function maxSpeed() { return Number(document.getElementById("spd").value); }
+function desired() {
+  const f = held.has("f"), b = held.has("b"), l = held.has("l"), r = held.has("r");
+  let vx = 0, wz = 0;
+  const s = maxSpeed();
+  if (f && !b) vx = s;
+  else if (b && !f) vx = -s;
+  if (l && !r) wz = 300;
+  else if (r && !l) wz = -300;
+  return {vx: Math.round(vx), wz: Math.round(wz)};
+}
+
+document.getElementById("spd").oninput = () => {
+  setText("spdv", (maxSpeed() / 1000).toFixed(2) + " m/s");
+};
+setText("spdv", (maxSpeed() / 1000).toFixed(2) + " m/s");
+
+// 方向按钮: 按下开始, 松开/移出/取消 立刻停
+document.querySelectorAll(".hold").forEach(btn => {
+  const dir = btn.dataset.hold;
+  const down = (e) => { e.preventDefault(); held.add(dir); btn.classList.add("on"); };
+  const up = (e) => { if (e) e.preventDefault(); held.delete(dir); btn.classList.remove("on"); };
+  btn.addEventListener("pointerdown", down);
+  btn.addEventListener("pointerup", up);
+  btn.addEventListener("pointercancel", up);
+  btn.addEventListener("pointerleave", up);
+  btn.addEventListener("contextmenu", (e) => e.preventDefault());
+});
+
+// 键盘
+window.addEventListener("keydown", (e) => {
+  const dir = KEYMAP[e.key];
+  if (!dir) return;
+  e.preventDefault();
+  held.add(dir);
+  document.querySelectorAll(".hold").forEach(b => { if (b.dataset.hold === dir) b.classList.add("on"); });
+});
+window.addEventListener("keyup", (e) => {
+  const dir = KEYMAP[e.key];
+  if (!dir) return;
+  e.preventDefault();
+  held.delete(dir);
+  document.querySelectorAll(".hold").forEach(b => { if (b.dataset.hold === dir) b.classList.remove("on"); });
+});
+// 切走页面/失焦: 全部松开 (服务端还有看门狗兜底)
+function releaseAll() {
+  held.clear();
+  document.querySelectorAll(".hold").forEach(b => b.classList.remove("on"));
+}
+window.addEventListener("blur", releaseAll);
+document.addEventListener("visibilitychange", () => { if (document.hidden) releaseAll(); });
+
+document.getElementById("stopbtn").onclick = async () => {
+  releaseAll();
+  lastSent = {vx: 0, wz: 0};
+  await post("/api/stop");
+};
+
+// 100 ms 的指令泵
+setInterval(async () => {
+  const d = desired();
+  const moving = (d.vx !== 0 || d.wz !== 0);
+  const wasMoving = (lastSent.vx !== 0 || lastSent.wz !== 0);
+  if (moving) {
+    lastSent = d;
+    await post("/api/cmd", {vx: d.vx, wz: d.wz, source: "web"});
+  } else if (wasMoving) {
+    lastSent = {vx: 0, wz: 0};
+    await post("/api/stop");
+  }
+}, 100);
 
 tick();
 setInterval(tick, 200);
@@ -485,12 +646,19 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path.startswith("/api/cmd"):
             vx = int(body.get("vx", 0))
             wz = int(body.get("wz", 0))
-            ok = self.link.send(self.link.frame_speed(vx, wz))
+            ok = self.link.set_cmd(vx, wz, str(body.get("source", "web")))
             self._send(200, json.dumps({"ok": ok, "vx": vx, "wz": wz}))
 
         elif self.path.startswith("/api/stop"):
-            ok = self.link.send(self.link.frame_speed(0, 0))
+            ok = self.link.stop_cmd("网页停车")
             self._send(200, json.dumps({"ok": ok}))
+
+        elif self.path.startswith("/api/keepalive"):
+            # 只续命不下发新指令(当前指令原样重发一次)
+            with self.link.lock:
+                vx, wz = self.link.cmd
+            ok = self.link.set_cmd(vx, wz, "keepalive")
+            self._send(200, json.dumps({"ok": ok, "vx": vx, "wz": wz}))
 
         else:
             self._send(404, json.dumps({"ok": False, "error": "not found"}))
