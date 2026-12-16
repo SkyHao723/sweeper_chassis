@@ -55,17 +55,28 @@ void Board_ParkUnusedPins(void)
     gpio.GPIO_Mode = GPIO_Mode_AIN;
     gpio.GPIO_Speed = GPIO_Speed_2MHz;
 
-    /* PA0(WKUP)/PA1/PA2/PA4 排针 CN5, PA5/PA6/PA7/PA8 未用
-       注意: 不碰 PA9/PA10(串口) PA11/PA12(CAN) PA13/PA14(SWD) PA15(按键) */
-    gpio.GPIO_Pin = GPIO_Pin_0 | GPIO_Pin_1 | GPIO_Pin_2 | GPIO_Pin_4 |
-                    GPIO_Pin_5 | GPIO_Pin_6 | GPIO_Pin_7 | GPIO_Pin_8;
+    /* PA0/PA1(原 INA226 液位计软 I2C) 和 PA5/PA6/PA7/PA8 未用
+       注意: 不碰 PA2/PA4(原 MOS 输出, 下方保持低电平安全关断)
+             PA9/PA10(串口) PA11/PA12(CAN) PA13/PA14(SWD) PA15(按键) */
+    gpio.GPIO_Pin = GPIO_Pin_0 | GPIO_Pin_1 | GPIO_Pin_5 | GPIO_Pin_6 |
+                    GPIO_Pin_7 | GPIO_Pin_8;
     GPIO_Init(GPIOA, &gpio);
 
-    /* PB0/PB1/PB2 排针 CN6, PB3/PB4 与 PB12~PB15 未用
-       注意: 不碰 PB5(RGB) PB6/PB7(IMU) PB8/PB9(显示) PB10/PB11(CH554) */
+    /* PA2/PA4 原 MOS 驱动输入(TC4427A)。该功能已删除, 但上电仍主动输出低,
+       保证两路负载保持关闭(高=导通); PA2 同时是 USART2_TX, 库仑计只用 RX PA3。 */
+    GPIO_ResetBits(GPIOA, GPIO_Pin_2 | GPIO_Pin_4);
+    gpio.GPIO_Pin = GPIO_Pin_2 | GPIO_Pin_4;
+    gpio.GPIO_Mode = GPIO_Mode_Out_PP;
+    gpio.GPIO_Speed = GPIO_Speed_2MHz;
+    GPIO_Init(GPIOA, &gpio);
+
+    /* PB0/PB1/PB2 排针 CN6, PB3/PB4、PB10/PB11(原 USART3 手柄) 与 PB12~PB15 未用
+       注意: 不碰 PB5(RGB) PB6/PB7(IMU) PB8/PB9(显示) */
+    gpio.GPIO_Mode = GPIO_Mode_AIN;
+    gpio.GPIO_Speed = GPIO_Speed_2MHz;
     gpio.GPIO_Pin = GPIO_Pin_0 | GPIO_Pin_1 | GPIO_Pin_2 | GPIO_Pin_3 |
-                    GPIO_Pin_4 | GPIO_Pin_12 | GPIO_Pin_13 |
-                    GPIO_Pin_14 | GPIO_Pin_15;
+                    GPIO_Pin_4 | GPIO_Pin_10 | GPIO_Pin_11 | GPIO_Pin_12 |
+                    GPIO_Pin_13 | GPIO_Pin_14 | GPIO_Pin_15;
     GPIO_Init(GPIOB, &gpio);
 
     /* PC13/PC14/PC15 未用 (PC14/PC15 还接着 32k 晶振的脚) */

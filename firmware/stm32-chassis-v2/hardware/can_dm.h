@@ -15,6 +15,8 @@
   *   使能/失能/清错: 控制帧 ID 0x200+CAN_ID, 8 字节 FFx7 + 命令字
   *                   0xFC 使能 / 0xFD 失能 / 0xFB 清错
   *   速度模式控制:   控制帧 ID 0x200+CAN_ID, 4 字节 float32 小端, 单位 rad/s
+  *   MIT 模式控制:   控制帧 ID = CAN_ID (注意没有 0x200 偏移), 8 字节:
+  *                   p_des(16bit)|v_des(12bit)|Kp(12bit)|Kd(12bit)|t_ff(12bit)
   *   参数写:         0x7FF, [idL, idH, 0x55, RID, uint32 小端 x4]
   *   参数读:         0x7FF, [idL, idH, 0x33, RID, 0,0,0,0]
   *                   ★ 回帧走电机的 MST_ID (实测), 不是 0x7FF
@@ -29,8 +31,8 @@
   *     左轮 = CAN_ID 2 / MST_ID 0x12     右轮 = CAN_ID 1 / MST_ID 0x11
   *   达妙出厂默认 1 号板是"右轮", 这里做了交换, 所以 CAN_DM_LEFT_* 是 2。
   *
-  * ★ 失能不制动: 达妙失能后三相输出关断, 转子自由滑行。所以"停车"必须
-  *   发速度 0 (闭环刹住), 只有 PUSH(推行)模式才主动失能让车能推。
+  * ★ PUSH(推行)模式: 先在速度模式下按减速斜坡降到 0, 再切到 MIT 模式并
+  *   持续下发 0 扭矩(Kp=Kd=0, t_ff=0), 电机不输出力矩, 可以人工推车。
   ******************************************************************************
   */
 
@@ -49,11 +51,14 @@
 #define CAN_DM_PMAX          12.566f
 #define CAN_DM_VMAX          100.0f
 #define CAN_DM_TMAX          40.0f
+#define CAN_DM_KP_MAX        500.0f
+#define CAN_DM_KD_MAX        5.0f
 
 /* 寄存器与命令字 */
 #define CAN_DM_PARAM_ID      0x7FFu
 #define CAN_DM_RID_CTRL_MODE 0x0Au
 #define CAN_DM_MODE_VELOCITY 3u
+#define CAN_DM_MODE_MIT      1u
 #define CAN_DM_CMD_ENABLE    0xFCu
 #define CAN_DM_CMD_DISABLE   0xFDu
 #define CAN_DM_CMD_CLEAR_ERR 0xFBu
@@ -76,6 +81,13 @@ void CanDm_Poll(uint32_t now_ms);
 
 /* 下发速度 (rad/s, 驱动器方向)。index: 0=左 1=右 */
 void CanDm_SendSpeed(uint8_t index, float rad_s);
+
+/* 下发 MIT 控制帧 (位置 rad / 速度 rad/s / Kp / Kd / 前馈扭矩 Nm, 驱动器方向) */
+void CanDm_SendMit(uint8_t index, float p_rad, float v_rad_s,
+                   float kp, float kd, float t_ff_nm);
+
+/* MIT 零扭矩: p_des=0, v_des=0, Kp=0, Kd=0, t_ff=0 */
+void CanDm_SendMitZero(uint8_t index);
 
 /* 使能 / 失能 / 清错 */
 void CanDm_SendEnable(uint8_t index);

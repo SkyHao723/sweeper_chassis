@@ -8,14 +8,14 @@
 #include "icm42670.h"
 #include "aht20.h"
 #include "telemetry.h"
-#include "rc.h"
+#include "coulomb.h"
 #include "can_dm.h"
 #include "motion.h"
 
 /**
   ******************************************************************************
   * @file    main.c
-  * @brief   底盘主控 V2 (STM32F103C8T6) —— 电机 CAN 控制 + 点灯 + 模式 + IMU + 温湿度 + 遥控输入 + 上行遥测
+  * @brief   底盘主控 V2 (STM32F103C8T6) —— 电机 CAN 控制 + 点灯 + 模式 + IMU + 温湿度 + 库仑计 + 上行遥测
   *
   * 屏幕 8 行:
   *   0  TB01 CHASSIS V2
@@ -27,10 +27,9 @@
   *   6  IMU 0x67 AHT OK     ← IMU 探测到的地址(0=没找到) / AHT20 状态
   *   7  RX 12 RJ 0 RUN 5    ← 上位机速度帧数 / 被丢帧数 / 运行秒数
   *
-  * 三种模式 (见 mode.h):
+  * 两种模式 (见 mode.h):
   *   HOST 上位机控制  灯=蓝   接受上位机速度命令
-  *   RC   遥控        灯=绿   用左摇杆开车, 忽略上位机速度命令
-  *   PUSH 推行        灯=橙   电机失能, 人工推车
+  *   PUSH 推行        灯=橙   减速到 0 后切 MIT 0 扭矩, 人工推车
   *
   * 电机链路 (见 can_dm.h / motion.h):
   *   达妙 DM 轮毂电机 x2, CAN1 1 Mbps (PA12=TX, PA11=RX), 速度模式
@@ -38,31 +37,31 @@
   *   指令源 -> 缓起缓停 -> 差速逆解 -> 0x200+ID 速度帧, 20 ms 一拍
   *
   * 切换方式:
-  *   1) 按板载按键 PA15: 每按一下切下一个 (HOST -> RC -> PUSH -> HOST)
-  *   2) 上位机发功能帧: 7A 02 <mode> 00 00 00 <bcc> 7D
-  *      上位机控制 7A 02 00 00 00 00 78 7D
-  *      遥控       7A 02 01 00 00 00 79 7D
-  *      推行       7A 02 02 00 00 00 7A 7D
+  *   1) 按板载按键 PA15: 在 HOST <-> PUSH 之间切换
+ *   2) 上位机发功能帧: 7A 02 <mode> 00 00 00 <bcc> 7D
+ *      上位机控制 7A 02 00 00 00 00 78 7D
+ *      推行       7A 02 02 00 00 00 7A 7D
+ *   3) 上位机心跳: 7F <seq> <bcc> 7D, 500ms 收不到心跳直接停车
   *
-  * 手柄链路 (见 rc.h):
-  *   接收器(USB, 15B HID @500Hz) -> CH554G -> USART3(PB10/PB11) 115200 -> 本固件解析
-  *   没接 CH554G 时, 可以用 tools/v2_gamepad.py 从调试串口发 0x78 注入帧验证同一套逻辑。
-  *
-  * 上行 (20Hz 三种帧, 都走 USART1):
+  * 上行 (都走 USART1):
   *   0x7E 32 字节遥测: 模式/速度指令/加速度/角速度/IMU 温度/湿度/AHT20 温度/统计 (telemetry.h)
   *   0x7C 24 字节电机: 目标/实际 omega, 扭矩, ERR, MOS/线圈温度, CAN 统计 (telemetry.h)
-  *   0x79 19 字节遥控: 手柄 15 字节原始数据 + 在线标志 (rc.h)
+  *   0x74 16 字节电池: 电压/电流/容量/电量, 来自库仑计, 4Hz (telemetry.h)
   *
   * 传感器:
   *   ICM-42670-P  硬件 I2C1 (PB6=SCL, PB7=SDA)  加速度 ±4g / 陀螺 ±1000dps @200Hz
   *   AHT20        软件 I2C  (PB8=SCL, PB9=SDA)  与 OLED 共总线, 500ms 采一次
+ *
+  * 库仑计:
+  *   USART2 PA3 RX, 125000 8N1, 10 字节原始帧 (coulomb.h)
+  *   PA2/PA4 原 MOS 驱动输入在 Board_ParkUnusedPins() 中保持低电平(负载关闭)
   ******************************************************************************
   */
 
 /* 每种模式的灯色 (R,G,B)。0~255 会再按 WS2812_BRIGHTNESS_PERCENT 缩放 */
 static const uint8_t mode_led_color[MODE_COUNT][3] = {
     {0, 0, 255},   /* HOST 蓝 */
-    {0, 255, 0},   /* RC   绿 */
+    {0, 0, 0},     /* 1 已删除 (保留编号占位) */
     {255, 120, 0}, /* PUSH 橙 */
 };
 
@@ -72,6 +71,7 @@ static const uint8_t mode_led_color[MODE_COUNT][3] = {
 /* 传感器 / 遥测周期 (以 tick 为单位) */
 #define IMU_PERIOD_TICKS 5u    /* 50ms -> 20Hz */
 #define TELEMETRY_TICKS 5u     /* 50ms -> 20Hz */
+#define BATTERY_TICKS 25u      /* 250ms -> 4Hz */
 #define AHT_TRIGGER_TICKS 50u  /* 500ms 采一次温湿度 */
 #define SCREEN_TICKS 20u       /* 200ms 刷一次屏幕 */
 #define MOTION_TICKS 2u        /* 20ms -> 运动控制一拍 (与旧底盘固件一致) */
@@ -323,7 +323,7 @@ static void Show_BoardInfo(uint8_t oled_ok)
     Board_UartSend("\r\n\r\n");
     Board_UartSend("======================================\r\n");
     Board_UartSend(" TB01 chassis controller V2\r\n");
-    Board_UartSend(" modes: HOST / RC / PUSH\r\n");
+    Board_UartSend(" modes: HOST / PUSH\r\n");
     Board_UartSend("======================================\r\n");
     Board_UartSend("SYSCLK = ");
     Board_UartSendU32((uint32_t)(SystemCoreClock / 1000000));
@@ -341,13 +341,14 @@ static void Show_BoardInfo(uint8_t oled_ok)
     Board_UartSendU32(WS2812_BRIGHTNESS_PERCENT);
     Board_UartSend(" %\r\n");
     Board_UartSend("KEY    = PA15: press to switch mode\r\n");
-    Board_UartSend("UART   = speed 7B 11B / mode 7A 02 <mode> / inject 78\r\n");
-    Board_UartSend("UPLINK = tel 32B + motor 24B + rc 19B, all @20Hz\r\n");
+    Board_UartSend("UART   = speed 7B 11B / mode 7A 02 <mode> / hb 7F 4B\r\n");
+    Board_UartSend("WATCHDOG = no heartbeat > 500 ms -> immediate stop\r\n");
+    Board_UartSend("UPLINK = tel 32B + motor 24B @20Hz + batt 16B @4Hz\r\n");
     Board_UartSend("CAN    = 1Mbps PA12=TX PA11=RX, DM speed mode\r\n");
     Board_UartSend("MOTOR  = left ID2/MST0x12, right ID1/MST0x11\r\n");
     Board_UartSend("IMU    = ICM-42670-P on hardware I2C1 (PB6/PB7)\r\n");
     Board_UartSend("AHT20  = on soft I2C (PB8/PB9), 500ms sample\r\n");
-    Board_UartSend("RC     = USART3 PB11 RX, 115200, 15B HID @500Hz\r\n");
+    Board_UartSend("BATT   = coulomb meter on USART2 PA3 RX, 125000 8N1, 10B frame\r\n");
     Board_UartSend("\r\n");
 
     if (oled_ok == 0u)
@@ -368,6 +369,28 @@ static void Log_ModeChange(uint8_t old_mode, uint8_t new_mode, uint8_t source)
     Board_UartSend(" by ");
     Board_UartSend(Mode_SourceName(source));
     Board_UartSend("\r\n");
+}
+
+/* 库仑计: 每秒打一行原始值 (单位以库仑计协议为准, 例程未换算) */
+static void Log_Coulomb(void)
+{
+    const Coulomb_Data *data = Coulomb_Get();
+
+    Board_UartSend("[batt] V=");
+    Board_UartSendU32(data->voltage);
+    Board_UartSend(" I=");
+    Board_UartSendU32(data->current);
+    Board_UartSend(" C=");
+    Board_UartSendU32(data->capacity);
+    Board_UartSend(" P=");
+    Board_UartSendU32(data->percentage);
+    Board_UartSend(" f=");
+    Board_UartSendU32(Coulomb_FrameCount());
+    Board_UartSend(" b=");
+    Board_UartSendU32(Coulomb_BadCount());
+    Board_UartSend(" d=");
+    Board_UartSendU32(Coulomb_DropCount());
+    Board_UartSend((Coulomb_Online() != 0u) ? " ON\r\n" : " OFF\r\n");
 }
 
 /* ------------------------------- 主程序 ------------------------------- */
@@ -401,13 +424,14 @@ int main(void)
     uint8_t can_ok;
     uint32_t now_ms;
     Telemetry_MotorData motor;
+    Telemetry_BatteryData battery;
 
     Board_DwtInit();
     Board_SwdOnly();       /* 先关 JTAG, PA15 才能当普通 IO */
     Board_KeyInit();
-    Board_ParkUnusedPins();
+    Board_ParkUnusedPins();/* 含 PA2/PA4 输出低: 原 MOS 负载保持关闭 */
     Board_UartInit(115200);
-    Rc_Init();             /* USART3: 遥控手柄数据 (CH554G 转发) */
+    Coulomb_Init();        /* USART2 PA3: 库仑计 125000 8N1 */
 
     Ws2812_Init();
     /* 屏幕初始化内部会做 SoftI2c_Init + BusReset, AHT20 与它共总线, 必须之后初始化 */
@@ -479,6 +503,9 @@ int main(void)
         tick++;
         now_ms = tick * TICK_MS;
 
+        /* ---- 心跳超时检查 (在收本拍字节之前先看上一帧心跳是否过期) ---- */
+        Proto_Tick(now_ms);
+
         /* ---- 收上位机串口数据 (每次最多 128 字节, 不阻塞)
                字节由 USART1 中断搬进 256B 环形缓冲, 这里排空;
                10ms 一轮最多可以排 128 字节 = 12.8 kB/s, 比 115200 的 11.5 kB/s 略大,
@@ -493,8 +520,8 @@ int main(void)
             Proto_FeedByte(value);
         }
 
-        /* ---- 遥控手柄: 解析 USART3 收到的字节 (CH554G 转发的 15B 原始帧) ---- */
-        Rc_Poll();
+        /* ---- 库仑计: 解析 USART2 收到的 10B 帧 (PA3) ---- */
+        Coulomb_Poll();
 
         /* ---- 电机: 收反馈 + 每 20ms 跑一拍运动控制 (斜坡/逆解/下发) ---- */
         CanDm_Poll(now_ms);
@@ -590,7 +617,7 @@ int main(void)
             telemetry.imu_ok = imu_last_ok;
             telemetry.aht_ok = Aht20_HasSample();
 
-            /* 速度指令: 上报"斜坡之后、真正下发"的指令 (HOST/RC/PUSH 由 motion 统一处理) */
+            /* 速度指令: 上报"斜坡之后、真正下发"的指令 (HOST/PUSH 由 motion 统一处理) */
             Motion_GetCmd(&telemetry.vx_mm_s, &telemetry.wz_mrad_s);
 
             for (byte = 0; byte < 3u; byte++)
@@ -627,8 +654,19 @@ int main(void)
             motor.tx_fail = CanDm_TxFailCount();
             motor.fb_count = CanDm_FbCount();
             (void)Telemetry_SendMotor(&motor);
+        }
 
-            (void)Rc_SendFrame(); /* 手柄 15B 原始数据也 20Hz 带给上位机 */
+        /* ---- 电池帧 0x74 (16 字节, 4Hz) ---- */
+        if ((tick % BATTERY_TICKS) == 0u)
+        {
+            const Coulomb_Data *batt = Coulomb_Get();
+
+            battery.online = Coulomb_Online();
+            battery.voltage_mv = batt->voltage;
+            battery.current_ma = (int32_t)batt->current;
+            battery.capacity_mah = batt->capacity;
+            battery.percent = batt->percentage;
+            (void)Telemetry_SendBattery(&battery);
         }
 
         /* ---- 屏幕: 200ms 刷一次电机与传感器状态 ---- */
@@ -643,6 +681,7 @@ int main(void)
         {
             run_count++;
             Show_Counters(oled_ok, run_count);
+            Log_Coulomb();
         }
     }
 }

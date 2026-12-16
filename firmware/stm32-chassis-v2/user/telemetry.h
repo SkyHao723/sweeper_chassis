@@ -133,4 +133,42 @@ uint8_t Telemetry_SendMotor(const Telemetry_MotorData *data);
 /* 最近一次发出的电机帧 (调试用) */
 const volatile uint8_t *Telemetry_LastMotorFrame(void);
 
+/* ==========================================================================
+ * 第三类上行帧: 电池信息 (16 字节, 4Hz, 帧头 0x74)
+ * 数据来自 USART2 PA3 上的库仑计 (10 字节原始帧, 见 hardware/coulomb.h)。
+ *
+ *   [0]     0x74 帧头
+ *   [1]     flags bit0=库仑计在线/数据有效
+ *   [2..3]  电压 mV (uint16 BE)
+ *   [4..7]  电流 (int32 BE, 正=充电 负=放电, 库仑计原始值)
+ *   [8..11] 剩余容量 (uint32 BE, 库仑计原始值)
+ *   [12]    电量百分比 0~100
+ *   [13]    保留 0
+ *   [14]    BCC = XOR([0..13])
+ *   [15]    0x7D 帧尾
+ * ========================================================================== */
+
+#define TELEMETRY_BATTERY_HEAD 0x74u
+#define TELEMETRY_BATTERY_TAIL 0x7Du
+#define TELEMETRY_BATTERY_SIZE 16u
+#define TELEMETRY_BATTERY_FLAG_VALID 0x01u
+
+typedef struct
+{
+    uint8_t  online;
+    uint16_t voltage_mv;
+    int32_t  current_ma;
+    uint32_t capacity_mah;
+    uint8_t  percent;
+} Telemetry_BatteryData;
+
+/* 组电池帧到 frame (必须 >= TELEMETRY_BATTERY_SIZE 字节) */
+void Telemetry_BuildBattery(const Telemetry_BatteryData *data, uint8_t *frame);
+
+/* 组帧并发送, 返回 BCC */
+uint8_t Telemetry_SendBattery(const Telemetry_BatteryData *data);
+
+/* 最近一次发出的电池帧 (调试用) */
+const volatile uint8_t *Telemetry_LastBatteryFrame(void);
+
 #endif

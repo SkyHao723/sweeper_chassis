@@ -28,7 +28,6 @@ const char *Mode_Name(uint8_t mode)
     switch (mode)
     {
         case MODE_HOST: return "HOST";
-        case MODE_RC: return "RC";
         case MODE_PUSH: return "PUSH";
         default: return "?";
     }
@@ -39,7 +38,6 @@ const char *Mode_Hint(uint8_t mode)
     switch (mode)
     {
         case MODE_HOST: return "UART CMD OK";
-        case MODE_RC: return "REMOTE ONLY";
         case MODE_PUSH: return "MOTOR FREE";
         default: return "?";
     }
@@ -58,7 +56,7 @@ const char *Mode_SourceName(uint8_t source)
 
 uint8_t Mode_Set(uint8_t mode, uint8_t source)
 {
-    if (mode >= MODE_COUNT)
+    if (Mode_IsValid(mode) == 0u)
     {
         return 0;
     }
@@ -73,9 +71,14 @@ uint8_t Mode_Set(uint8_t mode, uint8_t source)
     return 1;
 }
 
+uint8_t Mode_IsValid(uint8_t mode)
+{
+    return ((mode == MODE_HOST) || (mode == MODE_PUSH)) ? 1u : 0u;
+}
+
 uint8_t Mode_Next(uint8_t source)
 {
-    uint8_t next = (uint8_t)((g_mode + 1u) % MODE_COUNT);
+    uint8_t next = (g_mode == MODE_HOST) ? MODE_PUSH : MODE_HOST;
     return Mode_Set(next, source);
 }
 

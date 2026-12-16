@@ -416,7 +416,7 @@
             </File>
           </Files>
         </Group>
-                <Group>
+        <Group>
           <GroupName>user</GroupName>
           <Files>
             <File>
@@ -475,16 +475,6 @@
               <FilePath>.\user\motion.h</FilePath>
             </File>
             <File>
-              <FileName>rc.c</FileName>
-              <FileType>1</FileType>
-              <FilePath>.\user\rc.c</FilePath>
-            </File>
-            <File>
-              <FileName>rc.h</FileName>
-              <FileType>5</FileType>
-              <FilePath>.\user\rc.h</FilePath>
-            </File>
-            <File>
               <FileName>stm32f10x_conf.h</FileName>
               <FileType>5</FileType>
               <FilePath>.\user\stm32f10x_conf.h</FilePath>
@@ -501,7 +491,7 @@
             </File>
           </Files>
         </Group>
-                <Group>
+        <Group>
           <GroupName>hardware</GroupName>
           <Files>
             <File>
@@ -563,6 +553,16 @@
               <FileName>can_dm.h</FileName>
               <FileType>5</FileType>
               <FilePath>.\hardware\can_dm.h</FilePath>
+            </File>
+            <File>
+              <FileName>coulomb.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>.\hardware\coulomb.c</FilePath>
+            </File>
+            <File>
+              <FileName>coulomb.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>.\hardware\coulomb.h</FilePath>
             </File>
           </Files>
         </Group>
@@ -818,7 +818,6 @@
         </Group>
       </Groups>
     </Target>
-    
   </Targets>
 
   <RTE>

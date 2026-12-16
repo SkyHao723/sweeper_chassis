@@ -3,7 +3,6 @@
 #include "can_dm.h"
 #include "mode.h"
 #include "proto.h"
-#include "rc.h"
 
 /**
   ******************************************************************************
@@ -12,10 +11,9 @@
   *
   * 与旧底盘固件 (firmware/stm32-chassis/user/main.c 的 Control_Tick +
   * Motors_Startup + Ramp_Step) 行为保持一致, 只是把"指令源"接到 v2 的
-  * 三种模式上:
+  * 两种模式上:
   *   HOST : 上位机 0x7B 速度帧 (锁存, 不会自己超时归零, 与 fw-v8.0 一致)
-  *   RC   : 手柄左摇杆 (rc.c 自己 300 ms 无帧就归零)
-  *   PUSH : 目标恒 0, 并且电机失能 -> 人工推车
+  *   PUSH : 先按减速斜坡把当前速度降到 0, 再切 MIT 并持续下发 0 扭矩
   ******************************************************************************
   */
 
@@ -24,7 +22,8 @@
 static float   s_ramp_vx;               /* 斜坡后的线速度 m/s */
 static float   s_ramp_wz;               /* 斜坡后的角速度 rad/s */
 static float   s_target_omega[2];       /* 下发给驱动器的目标 rad/s (已乘 DIR) */
-static uint8_t s_push_mode;             /* 1 = 当前 PUSH, 电机已失能 */
+static uint8_t s_push_mode;             /* 1 = 当前 PUSH (减速中或已切 MIT) */
+static uint8_t s_push_mit;              /* 1 = 已切 MIT 并下发 0 扭矩 */
 static uint8_t s_mode_last;             /* 上一拍的模式, 用来检测切换 */
 
 /* 浮点取绝对值 (不引 math.h, 与旧固件一致) */
@@ -90,12 +89,25 @@ void Motion_Init(void)
     s_ramp_vx = 0.0f;
     s_ramp_wz = 0.0f;
     s_push_mode = 0u;
+    s_push_mit = 0u;
     s_mode_last = Mode_Get();
 
     for (index = 0; index < 2u; index++)
     {
         s_target_omega[index] = 0.0f;
     }
+}
+
+static void Push_EnterMitZero(void)
+{
+    uint8_t index;
+
+    /* 模式切换会把电机内部命令值清零, 随后每拍持续发 MIT 0 扭矩 */
+    for (index = 0; index < 2u; index++)
+    {
+        CanDm_ParamWrite(index, CAN_DM_RID_CTRL_MODE, CAN_DM_MODE_MIT);
+    }
+    s_push_mit = 1u;
 }
 
 void Motion_Tick(uint32_t now_ms)
@@ -108,7 +120,7 @@ void Motion_Tick(uint32_t now_ms)
     int16_t cmd_vx = 0;
     int16_t cmd_wz = 0;
     uint8_t mode = Mode_Get();
-    uint8_t index;
+    uint8_t heartbeat_ok = Proto_HeartbeatOk();
     uint8_t online;
 
     /* -------------------- 模式切换: PUSH <-> 其它 -------------------- */
@@ -116,23 +128,15 @@ void Motion_Tick(uint32_t now_ms)
     {
         if (mode == MODE_PUSH)
         {
-            /* 进 PUSH: 先把目标清 0, 再失能 (达妙失能不制动, 可以推车) */
-            for (index = 0; index < 2u; index++)
-            {
-                CanDm_SendSpeed(index, 0.0f);
-            }
-            for (index = 0; index < 2u; index++)
-            {
-                CanDm_SendDisable(index);
-            }
+            /* 进 PUSH: 保持速度模式, 先把当前斜坡速度按减速斜坡降到 0 */
             s_push_mode = 1u;
-            s_ramp_vx = 0.0f;
-            s_ramp_wz = 0.0f;
+            s_push_mit = 0u;
         }
         else if (s_push_mode != 0u)
         {
-            /* 出 PUSH: 重新写模式 + 使能, 从 0 斜坡开始 */
+            /* 出 PUSH: 重新写速度模式 + 使能, 从 0 斜坡开始 */
             s_push_mode = 0u;
+            s_push_mit = 0u;
             s_ramp_vx = 0.0f;
             s_ramp_wz = 0.0f;
             CanDm_Startup();
@@ -141,13 +145,9 @@ void Motion_Tick(uint32_t now_ms)
     }
 
     /* -------------------- 取本拍原始指令 -------------------- */
-    if (mode == MODE_HOST)
+    if ((mode == MODE_HOST) && (heartbeat_ok != 0u))
     {
         Proto_GetHostCmd(&cmd_vx, &cmd_wz);
-    }
-    else if (mode == MODE_RC)
-    {
-        Rc_GetCmd(&cmd_vx, &cmd_wz);
     }
     else
     {
@@ -162,11 +162,29 @@ void Motion_Tick(uint32_t now_ms)
     online = (uint8_t)((CanDm_Online(0u) != 0u) && (CanDm_Online(1u) != 0u)) ? 1u : 0u;
 
 #if MOTION_RAMP_ENABLE
-    if ((online == 0u) || (s_push_mode != 0u))
+    if ((online == 0u) || (heartbeat_ok == 0u))
     {
-        /* 任一电机反馈掉线 -> 唯一急停入口: 直接清斜坡 (车可能正在动) */
+        /* 电机掉线 / 心跳超时: 直接清斜坡 (车可能正在动) */
         s_ramp_vx = 0.0f;
         s_ramp_wz = 0.0f;
+    }
+    else if (s_push_mode != 0u)
+    {
+        if (s_push_mit == 0u)
+        {
+            /* PUSH 减速段: 目标 0, 按规定的减速斜坡降下来 */
+            s_ramp_vx = Ramp_Step(s_ramp_vx, 0.0f,
+                                  MOTION_RAMP_VX_DEC * MOTION_DT_S,
+                                  MOTION_RAMP_VX_DEC * MOTION_DT_S);
+            s_ramp_wz = Ramp_Step(s_ramp_wz, 0.0f,
+                                  MOTION_RAMP_WZ_DEC * MOTION_DT_S,
+                                  MOTION_RAMP_WZ_DEC * MOTION_DT_S);
+        }
+        else
+        {
+            s_ramp_vx = 0.0f;
+            s_ramp_wz = 0.0f;
+        }
     }
     else
     {
@@ -178,9 +196,24 @@ void Motion_Tick(uint32_t now_ms)
                               MOTION_RAMP_WZ_DEC * MOTION_DT_S);
     }
 #else
-    s_ramp_vx = vx;
-    s_ramp_wz = wz;
+    if (s_push_mode != 0u)
+    {
+        s_ramp_vx = 0.0f;
+        s_ramp_wz = 0.0f;
+    }
+    else
+    {
+        s_ramp_vx = vx;
+        s_ramp_wz = wz;
+    }
 #endif
+
+    /* 减速到 0 后切换 MIT 模式, 后续持续下发 0 扭矩 */
+    if ((s_push_mode != 0u) && (s_push_mit == 0u) &&
+        (s_ramp_vx == 0.0f) && (s_ramp_wz == 0.0f))
+    {
+        Push_EnterMitZero();
+    }
 
     /* -------------------- 差速逆解 + 限幅 -------------------- */
     v_left = s_ramp_vx - (s_ramp_wz * (track_m * 0.5f));
@@ -205,10 +238,15 @@ void Motion_Tick(uint32_t now_ms)
     }
 
     /* -------------------- 下发 -------------------- */
-    if (s_push_mode == 0u)
+    if (s_push_mit == 0u)
     {
         CanDm_SendSpeed(0u, s_target_omega[0]);
         CanDm_SendSpeed(1u, s_target_omega[1]);
+    }
+    else
+    {
+        CanDm_SendMitZero(0u);
+        CanDm_SendMitZero(1u);
     }
     (void)now_ms;
 }

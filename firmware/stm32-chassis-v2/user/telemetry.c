@@ -22,6 +22,14 @@ static void PutU16(uint8_t *frame, uint8_t offset, uint16_t value)
     frame[offset + 1u] = (uint8_t)(value & 0xFFu);
 }
 
+static void PutU32(uint8_t *frame, uint8_t offset, uint32_t value)
+{
+    frame[offset] = (uint8_t)(value >> 24);
+    frame[offset + 1u] = (uint8_t)((value >> 16) & 0xFFu);
+    frame[offset + 2u] = (uint8_t)((value >> 8) & 0xFFu);
+    frame[offset + 3u] = (uint8_t)(value & 0xFFu);
+}
+
 static uint8_t Xor(const uint8_t *data, uint8_t length)
 {
     uint8_t value = 0;
@@ -210,4 +218,58 @@ uint8_t Telemetry_SendMotor(const Telemetry_MotorData *data)
 const volatile uint8_t *Telemetry_LastMotorFrame(void)
 {
     return s_last_motor_frame;
+}
+
+/* ============================ 电池帧 (0x74) ============================ */
+
+static volatile uint8_t s_last_battery_frame[TELEMETRY_BATTERY_SIZE];
+
+void Telemetry_BuildBattery(const Telemetry_BatteryData *data, uint8_t *frame)
+{
+    uint8_t index;
+    uint8_t online;
+
+    if ((data == 0) || (frame == 0))
+    {
+        return;
+    }
+
+    for (index = 0; index < TELEMETRY_BATTERY_SIZE; index++)
+    {
+        frame[index] = 0;
+    }
+
+    online = (data->online != 0u) ? 1u : 0u;
+    frame[0] = TELEMETRY_BATTERY_HEAD;
+    frame[1] = (online != 0u) ? TELEMETRY_BATTERY_FLAG_VALID : 0u;
+    if (online != 0u)
+    {
+        PutU16(frame, 2, data->voltage_mv);
+        PutU32(frame, 4, (uint32_t)data->current_ma);
+        PutU32(frame, 8, data->capacity_mah);
+        frame[12] = data->percent;
+    }
+    frame[13] = 0;
+    frame[14] = Xor(frame, 14u);
+    frame[15] = TELEMETRY_BATTERY_TAIL;
+}
+
+uint8_t Telemetry_SendBattery(const Telemetry_BatteryData *data)
+{
+    uint8_t frame[TELEMETRY_BATTERY_SIZE];
+    uint8_t index;
+
+    Telemetry_BuildBattery(data, frame);
+    for (index = 0; index < TELEMETRY_BATTERY_SIZE; index++)
+    {
+        s_last_battery_frame[index] = frame[index];
+    }
+    Board_UartSendBytes(frame, (uint16_t)TELEMETRY_BATTERY_SIZE);
+
+    return frame[14];
+}
+
+const volatile uint8_t *Telemetry_LastBatteryFrame(void)
+{
+    return s_last_battery_frame;
 }

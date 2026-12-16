@@ -1,13 +1,15 @@
 """底盘主控 V2 网页监视/控制面板（单文件，只用标准库 + pyserial）。
 
-把板子调试口（CH343P，如 COM18）上的两路上行帧解出来展示在网页上：
+把板子调试口（CH343P，如 COM18）上的上行帧解出来展示在网页上：
   - 0x7E 32 字节遥测帧：模式 / IMU 加速度陀螺 / 温湿度 / 速度指令 / 计数
   - 0x79 19 字节遥控帧：CH554G 转发的手柄 15 字节原始报告
+  - 0x75  5 字节 MOS 输出帧：PA2(INA)/PA4(INB) 两路输出状态 + 超时关断次数
 
 还能从网页下发：
   - 切模式（0x7A func=0x02：HOST / RC / PUSH）
   - HOST 模式下的速度指令（0x7B 11 字节速度帧）
   - 停车
+  - 两路 MOS 输出开关（0x7A func=0x01：开 / 关 / 翻转 / 点动；带 1.5 s 租约喂狗）
 
 用法：
     python tools/v2_web.py --port COM18
@@ -32,6 +34,10 @@ MODE_LED = {0: "#2b6cff", 1: "#20c060", 2: "#ff8a00"}   # 与板上 LED 颜色�
 # 死人开关: 网页每 100 ms 发一次速度指令; 超过这个时间没收到就自动发 0
 CMD_TIMEOUT_S = 0.60
 
+# MOS 输出: 网页每次操作(和 400 ms 心跳)续这么久的"人还在"租约;
+# 租约内服务端每 100 ms 发一帧空功能帧喂固件的 1 s 看门狗, 过期就停 -> 固件自动全关
+MOS_LEASE_S = 1.5
+
 
 # ----------------------------- 串口 & 帧解析 -----------------------------
 
@@ -48,15 +54,27 @@ class BoardLink:
         self.telemetry = None          # 最近一帧遥测的解码结果
         self.motor = None              # 最近一帧电机状态 (0x7C) 的解码结果
         self.rc = None                 # 最近一帧遥控的解码结果
+        self.mos = None                # 最近一帧 MOS 输出状态 (0x75) 的解码结果
         self.telemetry_count = 0
         self.motor_count = 0
         self.rc_count = 0
+        self.mos_count = 0
         self.bad_bytes = 0
         self.tel_ts = 0.0
         self.motor_ts = 0.0
         self.rc_ts = 0.0
+        self.mos_ts = 0.0
         self.started = time.time()
         self.error = ""
+
+        # ---- MOS 两路输出的"人还在"租约 ----
+        # 固件有 1 s 链路看门狗: 输出开着时上位机必须不停地发合法帧。
+        # 网页每 400 ms 调一次 /api/mos/keepalive 续租约; 租约有效期间服务端每
+        # 100 ms 发一帧空功能帧(7A 01 00 ...)喂狗 —— 这帧不改状态, 不动车速。
+        # 页面关了 / 断网 -> 租约 1.5 s 后过期 -> 停止喂狗 -> 固件 1 s 后自动全关。
+        self.mos_lease = 0.0           # 租约到期时间 (time.time())
+        self.mos_ka_count = 0
+        self.mos_ka_last = 0.0
 
         # ---- 死人开关 (dead-man switch) ----
         # 固件是"命令锁存"语义: 发一条速度就一直跑。所以这里必须兜底:
@@ -74,6 +92,7 @@ class BoardLink:
         self.ser = serial.Serial(self.port, self.baud, timeout=0.05)
         threading.Thread(target=self._reader, daemon=True).start()
         threading.Thread(target=self._watchdog, daemon=True).start()
+        threading.Thread(target=self._mos_pump, daemon=True).start()
 
     # ---- 指令 ----
     def set_cmd(self, vx_mm_s, wz_mrad_s=0, source="web"):
@@ -132,6 +151,10 @@ class BoardLink:
                 need, decoder = mon.MOTOR_SIZE, mon.decode_motor
             elif head == mon.RC_HEAD:
                 need, decoder = mon.RC_SIZE, mon.decode_rc
+            elif head == mon.LEVEL_HEAD:
+                need, decoder = mon.LEVEL_SIZE, mon.decode_level
+            elif head == mon.MOS_HEAD:
+                need, decoder = mon.MOS_SIZE, mon.decode_mos
             else:
                 with self.lock:
                     self.bad_bytes += 1
@@ -159,6 +182,10 @@ class BoardLink:
                     self.motor = info
                     self.motor_count += 1
                     self.motor_ts = now
+                elif head == mon.MOS_HEAD:
+                    self.mos = info
+                    self.mos_count += 1
+                    self.mos_ts = now
                 else:
                     self.rc = info
                     self.rc_count += 1
@@ -189,18 +216,67 @@ class BoardLink:
         body = bytes([0x7A, 0x02, mode & 0xFF, 0, 0, 0])
         return body + bytes([mon.xor_bcc(body), 0x7D])
 
+    def frame_mos(self, mask, action):
+        """功能帧 0x7A func=0x01: mask bit0=A/PA2 bit1=B/PA4, action 见 mos.h"""
+        body = bytes([0x7A, 0x01, int(mask) & 0xFF, int(action) & 0xFF, 0, 0])
+        return body + bytes([mon.xor_bcc(body), 0x7D])
+
+    # ---- MOS 两路输出 (PA2=INA, PA4=INB -> TC4427A -> 两个低边 MOS) ----
+    def set_mos(self, mask, action, source="web"):
+        """action: 0 关 / 1 开 / 2 翻转 / >=3 点动 (action*10 ms 后固件自动关)"""
+        mask = int(mask) & 0x03
+        action = int(action) & 0xFF
+        if mask == 0:
+            return False
+        ok = self.send(self.frame_mos(mask, action))
+        with self.lock:
+            if action == 0:
+                self.mos_lease = 0.0          # 关了就不用再喂狗
+            else:
+                self.mos_lease = time.time() + MOS_LEASE_S
+        return ok
+
+    def mos_keepalive(self):
+        """网页每 400 ms 续一次租约 (页面上还显示有输出开着时)。"""
+        with self.lock:
+            self.mos_lease = time.time() + MOS_LEASE_S
+        return True
+
+    def _mos_pump(self):
+        """有输出开着且租约有效 -> 每 100 ms 发一帧空功能帧, 喂固件的 1 s 看门狗。
+
+        mask=0 的 0x7A 01 帧固件不当作任何动作(不改状态、不动车速), 但算"链路还活着"。
+        """
+        while not self.stop_evt.is_set():
+            time.sleep(0.05)
+            now = time.time()
+            with self.lock:
+                lease = self.mos_lease
+                state = self.mos["state"] if self.mos else 0
+            if state == 0 or lease <= now:
+                continue
+            if (now - self.mos_ka_last) < 0.10:
+                continue
+            self.mos_ka_last = now
+            self.send(self.frame_mos(0x00, 0x00))
+            with self.lock:
+                self.mos_ka_count += 1
+
     # ---- 对外快照 ----
     def snapshot(self):
         with self.lock:
             tel = dict(self.telemetry) if self.telemetry else None
             mot = dict(self.motor) if self.motor else None
             rc = dict(self.rc) if self.rc else None
+            mos = dict(self.mos) if self.mos else None
             if tel is not None:
                 tel.pop("raw", None)
             if mot is not None:
                 mot.pop("raw", None)
             if rc is not None:
                 rc.pop("raw", None)
+            if mos is not None:
+                mos.pop("raw", None)
 
             hist = list(self._tel_hist)
             hz = 0.0
@@ -211,6 +287,7 @@ class BoardLink:
             age_tel = (time.time() - self.tel_ts) if self.tel_ts else None
             age_mot = (time.time() - self.motor_ts) if self.motor_ts else None
             age_rc = (time.time() - self.rc_ts) if self.rc_ts else None
+            age_mos = (time.time() - self.mos_ts) if self.mos_ts else None
 
             return {
                 "ok": True,
@@ -219,15 +296,20 @@ class BoardLink:
                 "telemetry": tel,
                 "motor": mot,
                 "rc": rc,
+                "mos": mos,
                 "link": {
                     "telemetry_frames": self.telemetry_count,
                     "motor_frames": self.motor_count,
                     "rc_frames": self.rc_count,
+                    "mos_frames": self.mos_count,
                     "telemetry_hz": round(hz, 1),
                     "bad_bytes": self.bad_bytes,
                     "telemetry_age_s": None if age_tel is None else round(age_tel, 2),
                     "motor_age_s": None if age_mot is None else round(age_mot, 2),
                     "rc_age_s": None if age_rc is None else round(age_rc, 2),
+                    "mos_age_s": None if age_mos is None else round(age_mos, 2),
+                    "mos_keepalives": self.mos_ka_count,
+                    "mos_lease_s": round(max(0.0, self.mos_lease - time.time()), 2),
                     "error": self.error,
                 },
                 "cmd": {
@@ -343,6 +425,33 @@ small{color:var(--dim)}
     <div class="row"><span class="k">Z（扳机差）</span><span class="v" id="rcz">--</span></div>
     <div class="row"><span class="k">十字键</span><span class="v" id="rchat">--</span></div>
     <div class="row"><span class="k">按钮</span><span class="v" id="rcbtn">--</span></div>
+  </div>
+
+  <div class="card">
+    <h2>MOS 输出（PA2=INA / PA4=INB → TC4427A）</h2>
+    <div class="row"><span class="k"><span id="mosdota" class="dot"></span>A 路 PA2</span><span class="v" id="mosa">--</span></div>
+    <div class="row"><span class="k"><span id="mosdotb" class="dot"></span>B 路 PA4</span><span class="v" id="mosb">--</span></div>
+    <div style="height:6px"></div>
+    <div class="pad">
+      <button data-mos="1-1">A 开</button>
+      <button data-mos="1-0">A 关</button>
+      <button data-mos="1-2">A 翻转</button>
+    </div>
+    <div class="pad">
+      <button data-mos="2-1">B 开</button>
+      <button data-mos="2-0">B 关</button>
+      <button data-mos="2-2">B 翻转</button>
+    </div>
+    <div class="pad" style="grid-template-columns:1fr 1fr">
+      <button data-mos="3-1">两路开</button>
+      <button class="stop" data-mos="3-0">两路全关</button>
+    </div>
+    <div class="row"><span class="k">点动（自动关）</span><span class="v">
+      <button data-mos="1-50" style="padding:4px 8px">A 0.5s</button>
+      <button data-mos="2-50" style="padding:4px 8px">B 0.5s</button></span></div>
+    <div class="row"><span class="k">超时自动关断</span><span class="v" id="mosto">--</span></div>
+    <div class="row"><span class="k">喂狗帧 / 租约</span><span class="v" id="moska">--</span></div>
+    <small>输出开着时网页每 0.4 s 续租约、服务端每 0.1 s 喂狗；关掉网页或断网 1 s 后固件自动全关。</small>
   </div>
 
   <div class="card">
@@ -464,6 +573,25 @@ async function tick() {
     setText("rconline", "还没收到");
   }
 
+  // MOS 两路输出
+  const mo = s.mos;
+  if (mo) {
+    setText("mosa", mo.a ? "开" : "关");
+    setText("mosb", mo.b ? "开" : "关");
+    document.getElementById("mosdota").className = "dot" + (mo.a ? " on" : "");
+    document.getElementById("mosdotb").className = "dot" + (mo.b ? " on" : "");
+    setText("mosto", mo.timeouts + " 次");
+    setText("moska", L.mos_keepalives + " 帧 · 租约 " +
+      (L.mos_lease_s > 0 ? L.mos_lease_s + " s" : "无"));
+    mosState = mo.state;
+  } else {
+    document.getElementById("mosdota").className = "dot";
+    document.getElementById("mosdotb").className = "dot";
+    setText("mosa", "--");
+    setText("mosb", "--");
+    mosState = 0;
+  }
+
   if (m) {
     document.getElementById("lmot").className = "dot" + (m.l_online ? " on" : "");
     document.getElementById("rmot").className = "dot" + (m.r_online ? " on" : "");
@@ -512,6 +640,7 @@ document.querySelectorAll(".modebtn").forEach(b => b.onclick = () => post("/api/
 //       松手立刻发 0; 万一浏览器崩了/断网, 服务端 0.6 s 后自己发 0。
 const held = new Set();      // 'f' 前 / 'b' 后 / 'l' 左 / 'r' 右
 let lastSent = {vx: 0, wz: 0};
+let mosState = 0;            // 固件回报的 MOS 输出位图 (bit0=A, bit1=B)
 const KEYMAP = {
   "w": "f", "W": "f", "ArrowUp": "f",
   "s": "b", "S": "b", "ArrowDown": "b",
@@ -591,6 +720,16 @@ setInterval(async () => {
   }
 }, 100);
 
+// ---------------- MOS 两路输出 ----------------
+// data-mos="掩码-动作": 掩码 1=A(PA2) 2=B(PA4) 3=两路; 动作 0 关 / 1 开 / 2 翻转 / >=3 点动(×10ms)
+document.querySelectorAll("[data-mos]").forEach(b => b.onclick = () => {
+  const p = b.dataset.mos.split("-").map(Number);
+  post("/api/mos", {mask: p[0], action: p[1]});
+});
+
+// 有输出开着时每 400 ms 续租约; 页面关了/断网 -> 服务端停止喂狗 -> 固件 1 s 后自动全关
+setInterval(() => { if (mosState) post("/api/mos/keepalive", {}); }, 400);
+
 tick();
 setInterval(tick, 200);
 </script>
@@ -659,6 +798,19 @@ class Handler(BaseHTTPRequestHandler):
                 vx, wz = self.link.cmd
             ok = self.link.set_cmd(vx, wz, "keepalive")
             self._send(200, json.dumps({"ok": ok, "vx": vx, "wz": wz}))
+
+        elif self.path.startswith("/api/mos/keepalive"):
+            self.link.mos_keepalive()
+            self._send(200, json.dumps({"ok": True}))
+
+        elif self.path.startswith("/api/mos"):
+            mask = int(body.get("mask", 0)) & 0x03
+            action = int(body.get("action", 0)) & 0xFF
+            if mask == 0:
+                self._send(400, json.dumps({"ok": False, "error": "mask 至少选一路 (1=A, 2=B, 3=两路)"}))
+                return
+            ok = self.link.set_mos(mask, action, str(body.get("source", "web")))
+            self._send(200, json.dumps({"ok": ok, "mask": mask, "action": action}))
 
         else:
             self._send(404, json.dumps({"ok": False, "error": "not found"}))

@@ -210,6 +210,82 @@ def format_motor(info):
                " PUSH" if info["push_mode"] else ""))
 
 
+# ----------------------------- 液位上行帧 (0x76, 20 字节) -----------------------------
+
+LEVEL_HEAD = 0x76
+LEVEL_SIZE = 20
+LEVEL_STATUS = ["ABSENT", "OPEN", "UNDER", "OK", "OVER", "OFFLINE"]
+
+
+def decode_level(frame):
+    """20 字节: 76 | flags | uv L/R | mV L/R | uA L/R | status L/R | pct L/R | BCC | 7D
+
+    ch0 = I2C 地址较小的那颗 INA226。电流 uA/1000 = mA, 4mA=0% 20mA=100%。
+    """
+    if len(frame) != LEVEL_SIZE:
+        return None
+    if frame[0] != LEVEL_HEAD or frame[19] != TAIL:
+        return None
+    if xor_bcc(frame[:18]) != frame[18]:
+        return None
+    flags = frame[1]
+    return {
+        "flags": flags,
+        "present": [bool(flags & 0x01), bool(flags & 0x02)],
+        "id_ok": [bool(flags & 0x04), bool(flags & 0x08)],
+        "in_range": [bool(flags & 0x10), bool(flags & 0x20)],
+        "shunt_uv": [i16(frame, 2), i16(frame, 4)],
+        "bus_mv": [u16(frame, 6), u16(frame, 8)],
+        "current_ua": [i16(frame, 10), i16(frame, 12)],
+        "status": [frame[14], frame[15]],
+        "percent": [frame[16], frame[17]],
+        "raw": bytes(frame).hex(),
+    }
+
+
+def format_level(info):
+    parts = []
+    for ch in range(2):
+        if not info["present"][ch]:
+            parts.append("ch%d --" % ch)
+            continue
+        st = LEVEL_STATUS[info["status"][ch]] if info["status"][ch] < 6 else "?"
+        parts.append("ch%d %s I=%7.3fmA %3d%% bus=%5.2fV %5duV %-6s%s"
+                     % (ch, "idOK" if info["id_ok"][ch] else "id?-",
+                        info["current_ua"][ch] / 1000.0, info["percent"][ch],
+                        info["bus_mv"][ch] / 1000.0, info["shunt_uv"][ch], st,
+                        "" if info["in_range"][ch] else " !"))
+    return "[lvl] " + " | ".join(parts)
+
+
+# ----------------------------- MOS 输出上行帧 (0x75, 5 字节) -----------------------------
+
+MOS_HEAD = 0x75
+MOS_SIZE = 5
+
+
+def decode_mos(frame):
+    """5 字节: 75 | state(bit0=A/PA2, bit1=B/PA4) | 因链路超时自动关断的次数 | BCC | 7D"""
+    if len(frame) != MOS_SIZE:
+        return None
+    if frame[0] != MOS_HEAD or frame[4] != TAIL:
+        return None
+    if xor_bcc(frame[:3]) != frame[3]:
+        return None
+    return {
+        "state": frame[1],
+        "a": bool(frame[1] & 0x01),
+        "b": bool(frame[1] & 0x02),
+        "timeouts": frame[2],
+        "raw": bytes(frame).hex(),
+    }
+
+
+def format_mos(info):
+    return "[mos] A=%s B=%s 超时关断 %d 次" % (
+        "开" if info["a"] else "关", "开" if info["b"] else "关", info["timeouts"])
+
+
 # ----------------------------- 串口实时 -----------------------------
 
 
@@ -224,9 +300,13 @@ def run_serial(port, baud, seconds):
     frames = 0
     rc_frames = 0
     motor_frames = 0
+    level_frames = 0
+    mos_frames = 0
     bad = 0
     last_rc = None
+    last_mos = None
     last_motor_print = 0.0
+    last_level_print = 0.0
 
     with serial.Serial(port, baud, timeout=0.2) as link:
         print("串口 %s @%d, 按 Ctrl-C 结束" % (port, baud))
@@ -237,7 +317,7 @@ def run_serial(port, baud, seconds):
             if chunk:
                 buffer.extend(chunk)
 
-            # 三种帧都要认: 0x7E 遥测(32B) / 0x7C 电机(24B) / 0x79 遥控(19B)
+            # 五种帧都要认: 0x7E 遥测(32B) / 0x7C 电机(24B) / 0x79 遥控(19B) / 0x76 液位(20B) / 0x75 MOS(5B)
             while True:
                 if not buffer:
                     break
@@ -251,6 +331,12 @@ def run_serial(port, baud, seconds):
                 elif head == RC_HEAD:
                     need = RC_SIZE
                     decoder = decode_rc
+                elif head == LEVEL_HEAD:
+                    need = LEVEL_SIZE
+                    decoder = decode_level
+                elif head == MOS_HEAD:
+                    need = MOS_SIZE
+                    decoder = decode_mos
                 else:
                     bad += 1
                     del buffer[:1]
@@ -274,6 +360,18 @@ def run_serial(port, baud, seconds):
                     if (now - last_motor_print) >= 1.0:
                         last_motor_print = now
                         print("[%6.2fs] %s" % (now % 1000, format_motor(info)))
+                elif head == LEVEL_HEAD:
+                    level_frames += 1
+                    now = time.time()
+                    if (now - last_level_print) >= 1.0:
+                        last_level_print = now
+                        print("[%6.2fs] %s" % (now % 1000, format_level(info)))
+                elif head == MOS_HEAD:
+                    mos_frames += 1
+                    line = format_mos(info)
+                    if line != last_mos:      # 5 Hz 太密, 状态变了才打
+                        last_mos = line
+                        print("[%6.2fs] %s" % (time.time() % 1000, line))
                 else:
                     rc_frames += 1
                     line = format_rc(info)
@@ -282,8 +380,8 @@ def run_serial(port, baud, seconds):
                         print("[%6.2fs] %s" % (time.time() % 1000, line))
 
     print("")
-    print("共 %d 帧遥测, %d 帧电机, %d 帧遥控, 丢弃 %d 字节组"
-          % (frames, motor_frames, rc_frames, bad))
+    print("共 %d 帧遥测, %d 帧电机, %d 帧遥控, %d 帧液位, %d 帧 MOS, 丢弃 %d 字节组"
+          % (frames, motor_frames, rc_frames, level_frames, mos_frames, bad))
     return 0
 
 

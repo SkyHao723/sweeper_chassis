@@ -1,7 +1,6 @@
 #include "proto.h"
 #include "board.h"
 #include "mode.h"
-#include "rc.h"
 
 /**
   ******************************************************************************
@@ -15,7 +14,7 @@
   ******************************************************************************
   */
 
-static uint8_t s_buf[PROTO_PAD_SIZE]; /* 最长的一帧: 调试注入帧 18 字节 */
+static uint8_t s_buf[PROTO_CMD_SIZE]; /* 最长的一帧: 速度帧 11 字节 */
 static uint8_t s_len;
 
 static int16_t s_host_vx_mm_s;
@@ -25,6 +24,11 @@ static uint16_t s_host_cmds;
 static uint16_t s_host_rejected;
 static uint16_t s_bad_frames;
 static uint16_t s_func_frames;
+
+static uint32_t s_now_ms;
+static uint32_t s_heartbeat_last_ms;
+static uint8_t s_heartbeat_seen;
+static uint8_t s_heartbeat_ok;
 
 /* 每次进入非 HOST 模式只提醒一次"命令被丢弃", 免得 30Hz 刷屏 */
 static uint8_t s_reject_warned;
@@ -59,12 +63,25 @@ static void Proto_Log(const char *text)
 
 static void Proto_Dispatch(const uint8_t *frame)
 {
+    /* ---------- 心跳帧 ---------- */
+    if (frame[0] == PROTO_HEARTBEAT_HEAD)
+    {
+        s_heartbeat_seen = 1u;
+        s_heartbeat_last_ms = s_now_ms;
+        if (s_heartbeat_ok == 0u)
+        {
+            s_heartbeat_ok = 1u;
+            Proto_Log("heartbeat ok");
+        }
+        return;
+    }
+
     /* ---------- 速度帧 ---------- */
     if (frame[0] == PROTO_CMD_HEAD)
     {
         if (Mode_Get() != MODE_HOST)
         {
-            /* 遥控/推行模式下不接受上位机速度命令 */
+            /* 推行模式下不接受上位机速度命令 */
             s_host_rejected++;
             if (s_reject_warned == 0)
             {
@@ -72,6 +89,17 @@ static void Proto_Dispatch(const uint8_t *frame)
                 Board_UartSend("[proto] speed cmd ignored, mode = ");
                 Board_UartSend(Mode_Name(Mode_Get()));
                 Board_UartSend("\r\n");
+            }
+            return;
+        }
+        if (s_heartbeat_ok == 0u)
+        {
+            /* 心跳超时/从未收到心跳: 不接受速度命令 */
+            s_host_rejected++;
+            if (s_reject_warned == 0u)
+            {
+                s_reject_warned = 1;
+                Proto_Log("speed cmd ignored, heartbeat timeout");
             }
             return;
         }
@@ -83,20 +111,13 @@ static void Proto_Dispatch(const uint8_t *frame)
         return;
     }
 
-    /* ---------- 调试注入帧: 15 字节手柄原始数据 ---------- */
-    if (frame[0] == PROTO_PAD_HEAD)
-    {
-        (void)Rc_InjectFrame(&frame[1]);
-        return;
-    }
-
     /* ---------- 功能帧 ---------- */
     s_func_frames++;
 
     switch (frame[1])
     {
         case PROTO_FUNC_ID_SET_MODE:
-            if (frame[2] < MODE_COUNT)
+            if (Mode_IsValid(frame[2]) != 0u)
             {
                 Mode_Set(frame[2], MODE_SRC_UART);
             }
@@ -104,10 +125,6 @@ static void Proto_Dispatch(const uint8_t *frame)
             {
                 Proto_Log("set_mode: bad mode id");
             }
-            break;
-
-        case PROTO_FUNC_ID_AUX_BTN:
-            /* V2 板没有刷盘/风机这级硬件, 收到只计数, 不做事 */
             break;
 
         default:
@@ -134,9 +151,9 @@ static uint8_t Proto_FrameNeed(void)
     {
         return (uint8_t)PROTO_FUNC_SIZE;
     }
-    if (s_buf[0] == PROTO_PAD_HEAD)
+    if (s_buf[0] == PROTO_HEARTBEAT_HEAD)
     {
-        return (uint8_t)PROTO_PAD_SIZE;
+        return (uint8_t)PROTO_HEARTBEAT_SIZE;
     }
     return 1u;
 }
@@ -163,7 +180,7 @@ static uint8_t Proto_FrameOk(uint8_t need)
     {
         return 0;
     }
-    /* 0x7B 帧: [9]=XOR([0..8])；0x7A 帧: [6]=XOR([0..5]) */
+    /* 所有帧: 末尾两个字节分别是 BCC 和 0x7D */
     return (Proto_Xor(s_buf, (uint8_t)(need - 2u)) == s_buf[need - 2u]) ? 1u : 0u;
 }
 
@@ -177,6 +194,40 @@ void Proto_Init(void)
     s_bad_frames = 0;
     s_func_frames = 0;
     s_reject_warned = 0;
+    s_now_ms = 0;
+    s_heartbeat_last_ms = 0;
+    s_heartbeat_seen = 0;
+    s_heartbeat_ok = 0;
+}
+
+void Proto_Tick(uint32_t now_ms)
+{
+    s_now_ms = now_ms;
+
+    if ((s_heartbeat_seen != 0u) &&
+        ((uint32_t)(now_ms - s_heartbeat_last_ms) <= PROTO_HEARTBEAT_TIMEOUT_MS))
+    {
+        if (s_heartbeat_ok == 0u)
+        {
+            s_heartbeat_ok = 1u;
+            Proto_Log("heartbeat ok");
+        }
+        return;
+    }
+
+    /* 超时或从未收到心跳: 清速度指令, 运动控制下一拍直接下发 0 */
+    s_host_vx_mm_s = 0;
+    s_host_wz_mrad_s = 0;
+    if (s_heartbeat_ok != 0u)
+    {
+        s_heartbeat_ok = 0u;
+        Proto_Log("heartbeat timeout, stop");
+    }
+}
+
+uint8_t Proto_HeartbeatOk(void)
+{
+    return s_heartbeat_ok;
 }
 
 void Proto_FeedByte(uint8_t byte)
@@ -184,7 +235,7 @@ void Proto_FeedByte(uint8_t byte)
     uint8_t need;
 
     /* 缓冲满了先丢掉最老的, 保证永远有新字节的位置 */
-    if (s_len >= (uint8_t)PROTO_PAD_SIZE)
+    if (s_len >= (uint8_t)PROTO_CMD_SIZE)
     {
         Proto_DropFirst();
     }

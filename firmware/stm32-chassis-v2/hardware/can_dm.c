@@ -95,6 +95,22 @@ static float UintToFloat(uint32_t x, float x_min, float x_max, uint8_t bits)
     return ((float)x * span / (float)((1UL << bits) - 1UL)) + x_min;
 }
 
+static uint16_t FloatToUint(float x, float x_min, float x_max, uint8_t bits)
+{
+    float span = x_max - x_min;
+    float offset = x_min;
+
+    if (x < x_min)
+    {
+        x = x_min;
+    }
+    else if (x > x_max)
+    {
+        x = x_max;
+    }
+    return (uint16_t)((x - offset) * (float)((1UL << bits) - 1UL) / span);
+}
+
 static void Dm_DecodeFeedback(uint8_t index, const CanRxMsg *rx)
 {
     uint32_t pos_i;
@@ -207,6 +223,45 @@ void CanDm_SendSpeed(uint8_t index, float rad_s)
     d[2] = u.b[2];
     d[3] = u.b[3];
     Can_SendFrame((uint16_t)(0x200u + s_can_id[index]), d, 4u);
+}
+
+void CanDm_SendMit(uint8_t index, float p_rad, float v_rad_s,
+                   float kp, float kd, float t_ff_nm)
+{
+    uint16_t pos_i;
+    uint16_t vel_i;
+    uint16_t kp_i;
+    uint16_t kd_i;
+    uint16_t tq_i;
+    uint8_t d[8];
+
+    if (index >= CAN_DM_MOTOR_COUNT)
+    {
+        return;
+    }
+
+    pos_i = FloatToUint(p_rad, -CAN_DM_PMAX, CAN_DM_PMAX, 16u);
+    vel_i = FloatToUint(v_rad_s, -CAN_DM_VMAX, CAN_DM_VMAX, 12u);
+    kp_i = FloatToUint(kp, 0.0f, CAN_DM_KP_MAX, 12u);
+    kd_i = FloatToUint(kd, 0.0f, CAN_DM_KD_MAX, 12u);
+    tq_i = FloatToUint(t_ff_nm, -CAN_DM_TMAX, CAN_DM_TMAX, 12u);
+
+    d[0] = (uint8_t)(pos_i >> 8);
+    d[1] = (uint8_t)(pos_i & 0xFFu);
+    d[2] = (uint8_t)(vel_i >> 4);
+    d[3] = (uint8_t)(((vel_i & 0x0Fu) << 4) | (kp_i >> 8));
+    d[4] = (uint8_t)(kp_i & 0xFFu);
+    d[5] = (uint8_t)(kd_i >> 4);
+    d[6] = (uint8_t)(((kd_i & 0x0Fu) << 4) | (tq_i >> 8));
+    d[7] = (uint8_t)(tq_i & 0xFFu);
+
+    /* MIT 模式的帧 ID 是电机 CAN ID 本身, 不是 0x200+ID */
+    Can_SendFrame(s_can_id[index], d, 8u);
+}
+
+void CanDm_SendMitZero(uint8_t index)
+{
+    CanDm_SendMit(index, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
 }
 
 void CanDm_SendEnable(uint8_t index)

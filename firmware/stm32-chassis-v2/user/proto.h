@@ -6,8 +6,7 @@
   * @file    proto.h
   * @brief   上位机串口协议 (USART1 115200 8N1)
   *
-  * 这一版只需要"能收命令切换模式", 但帧格式直接沿用旧底盘那套, 以后做运动控制
-  * 不用改上位机。两帧都用 0x7D 结尾、BCC = 前面所有字节异或。
+ * 帧格式直接沿用旧底盘那套。所有帧都用 0x7D 结尾、BCC = 前面所有字节异或。
   *
   * 1) 速度帧 (11 字节, 上位机 20~30 Hz 发)
   *      [0]=0x7B  [1]=cmd(保留, 0)  [2]=保留
@@ -15,23 +14,21 @@
   *      [5..6]=vy  int16 大端  mm/s   (差速底盘不用, 填 0)
   *      [7..8]=wz  int16 大端  mrad/s
   *      [9]=BCC = XOR([0..8])   [10]=0x7D
-  *    ★ 只在 MODE_HOST 模式下接受; 遥控/推行模式下丢弃并计数(REJ)。
+  *    ★ 只在 MODE_HOST 模式下接受; 推行模式下丢弃并计数(REJ)。
   *
-  * 2) 功能帧 (8 字节, 偶发事件用)
+ * 2) 功能帧 (8 字节, 偶发事件用)
   *      [0]=0x7A  [1]=func  [2..5]=p0..p3  [6]=BCC = XOR([0..5])  [7]=0x7D
-  *      func=0x01 按辅助按钮(旧底盘的刷盘/风机, V2 板没有这级硬件, 收到只计数)
-  *      func=0x02 切换模式: p0 = 0 上位机控制 / 1 遥控 / 2 推行
+  *      func=0x02 切换模式: p0 = 0 上位机控制 / 2 推行
+  *                (功能帧 0x01 与手柄注入帧 0x78 已删除)
   *
   * 现成可抄的切换模式帧:
   *      上位机控制  7A 02 00 00 00 00 78 7D
-  *      遥控        7A 02 01 00 00 00 79 7D
-  *      推行        7A 02 02 00 00 00 7A 7D
-  *
-  * 3) 调试注入帧 (18 字节, 只给调试用)
- *      [0]=0x78  [1..15]=15 字节手柄原始 HID 报告  [16]=BCC=XOR([0..15])  [17]=0x7D
- *    ★ 正常的手柄数据是从 USART3 (CH554G) 进来的; 这一帧让上位机在没有接收器/
- *      没有 CH554G 时也能把 15 字节塞进同一条解析+映射路径, 用来验证遥控模式
- *      和上行遥控帧(0x79)。见 tools/v2_gamepad.py。
+ *      推行        7A 02 02 00 00 00 7A 7D
+ *
+ * 3) 心跳帧 (4 字节, 上位机建议 10Hz 发送)
+ *      [0]=0x7F  [1]=seq(任意递增, 接收端不检查)  [2]=BCC=XOR([0..1])  [3]=0x7D
+ *   超过 PROTO_HEARTBEAT_TIMEOUT_MS 没收到合法心跳时, 立即清速度指令并停车;
+ *   心跳恢复后需要重新发送速度帧才会继续运动。
  *
  * 串口只做"收", 不做应答/回包; 状态从屏幕和调试打印上看(以后再加回包)。
   ******************************************************************************
@@ -43,14 +40,20 @@
 #define PROTO_CMD_SIZE 11u
 #define PROTO_FUNC_HEAD 0x7Au
 #define PROTO_FUNC_SIZE 8u
-#define PROTO_PAD_HEAD 0x78u
-#define PROTO_PAD_SIZE 18u
+#define PROTO_HEARTBEAT_HEAD 0x7Fu
+#define PROTO_HEARTBEAT_SIZE 4u
+#define PROTO_HEARTBEAT_TIMEOUT_MS 500u
 #define PROTO_TAIL 0x7Du
 
-#define PROTO_FUNC_ID_AUX_BTN 0x01u
 #define PROTO_FUNC_ID_SET_MODE 0x02u
 
 void Proto_Init(void);
+
+/* 主循环每轮调用一次, 传入当前毫秒时间; 负责心跳超时检测 */
+void Proto_Tick(uint32_t now_ms);
+
+/* 1 = 当前心跳有效 (500ms 内收到过合法心跳帧) */
+uint8_t Proto_HeartbeatOk(void);
 
 /* 逐字节喂数据 (主循环从 USART1 读一个喂一个) */
 void Proto_FeedByte(uint8_t byte);

@@ -10,8 +10,8 @@
   *
   * 数据流 (每 20 ms 一拍):
   *   模式 HOST: 上位机速度帧 (0x7B) 里的 vx/wz     ┐
-  *   模式 RC  : 手柄左摇杆映射出的 vx/wz            ├-> 斜坡 -> 逆解 -> 限幅
-  *   模式 PUSH: 0 (并且电机失能, 可以自由推行)      ┘          -> 0x200+ID 速度帧
+  *   模式 PUSH: 减速到 0 后切 MIT 0 扭矩, 可推行    ┘-> 斜坡 -> 逆解 -> 限幅
+  *                                                     -> 0x200+ID 速度帧
   *
   * 逆解 (差速):
   *   v_left  = vx - wz * (TRACK/2)
@@ -67,7 +67,7 @@ void Motion_GetCmd(int16_t *vx_mm_s, int16_t *wz_mrad_s);
 float Motion_TargetOmega(uint8_t index);
 float Motion_ActualOmega(uint8_t index);
 
-/* 1 = 当前是 PUSH 模式 (电机已失能) */
+/* 1 = 当前是 PUSH 模式 (减速中或已切 MIT 0 扭矩) */
 uint8_t Motion_PushMode(void);
 
 #endif
