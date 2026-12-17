@@ -59,6 +59,19 @@ static void Proto_Log(const char *text)
     Board_UartSend("\r\n");
 }
 
+/* 合法的 0x7F 心跳或 0x7B 速度帧都说明上位机还在线。
+   旧上位机只发速度帧、不发心跳，不能因此把所有速度命令都拒掉。 */
+static void Proto_MarkHostAlive(void)
+{
+    s_heartbeat_seen = 1u;
+    s_heartbeat_last_ms = s_now_ms;
+    if (s_heartbeat_ok == 0u)
+    {
+        s_heartbeat_ok = 1u;
+        Proto_Log("heartbeat ok");
+    }
+}
+
 /* ------------------------------ 分发 ------------------------------ */
 
 static void Proto_Dispatch(const uint8_t *frame)
@@ -66,19 +79,16 @@ static void Proto_Dispatch(const uint8_t *frame)
     /* ---------- 心跳帧 ---------- */
     if (frame[0] == PROTO_HEARTBEAT_HEAD)
     {
-        s_heartbeat_seen = 1u;
-        s_heartbeat_last_ms = s_now_ms;
-        if (s_heartbeat_ok == 0u)
-        {
-            s_heartbeat_ok = 1u;
-            Proto_Log("heartbeat ok");
-        }
+        Proto_MarkHostAlive();
         return;
     }
 
     /* ---------- 速度帧 ---------- */
     if (frame[0] == PROTO_CMD_HEAD)
     {
+        /* 0x7B 也刷新 500 ms 超时: 兼容只发速度帧的旧上位机/ROS 驱动 */
+        Proto_MarkHostAlive();
+
         if (Mode_Get() != MODE_HOST)
         {
             /* 推行模式下不接受上位机速度命令 */
@@ -89,17 +99,6 @@ static void Proto_Dispatch(const uint8_t *frame)
                 Board_UartSend("[proto] speed cmd ignored, mode = ");
                 Board_UartSend(Mode_Name(Mode_Get()));
                 Board_UartSend("\r\n");
-            }
-            return;
-        }
-        if (s_heartbeat_ok == 0u)
-        {
-            /* 心跳超时/从未收到心跳: 不接受速度命令 */
-            s_host_rejected++;
-            if (s_reject_warned == 0u)
-            {
-                s_reject_warned = 1;
-                Proto_Log("speed cmd ignored, heartbeat timeout");
             }
             return;
         }
@@ -215,7 +214,7 @@ void Proto_Tick(uint32_t now_ms)
         return;
     }
 
-    /* 超时或从未收到心跳: 清速度指令, 运动控制下一拍直接下发 0 */
+    /* 超时或从未收到上位机帧: 清速度指令, 运动控制下一拍直接下发 0 */
     s_host_vx_mm_s = 0;
     s_host_wz_mrad_s = 0;
     if (s_heartbeat_ok != 0u)
