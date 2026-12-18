@@ -259,23 +259,35 @@ python tools/v2_rcinject.py 0   # 保持 HOST 模式
 | 写参数（模式等） | `0x7FF` | `[ID_L, ID_H, 0x55, RID, uint32 小端]`，`RID 0x0A = CTRL_MODE`(3=速度) |
 | 反馈 | `MST_ID` | `D0=id|(ERR<<4)`；`D1..2` 位置 16 bit；`D3~D4 高 4` 速度 12 bit；`D4 低 4~D5` 扭矩 12 bit；`D6` MOS 温度；`D7` 线圈温度；位置/速度/扭矩都按 `PMAX 12.566 / VMAX 100 / TMAX 40` 双极性展开 |
 
-本固件的接口与标定宏（`user/motion.h`，改完重编译即可，不用动别的文件）：
+本固件按车型分成两个 Keil target，几何参数和电机方向由 `VEHICLE_SEL` 统一选择
+（都在 `user/motion.h`，**不需要再手改源码里的轮距/方向宏**）：
+
+| 车型 | Keil target | `VEHICLE_SEL` | 轮距 | 电机方向（左 / 右） | 产物 |
+|------|-------------|---------------|------|---------------------|------|
+| **黄色扫地车** | `sweeper` | 1 | **670 mm** | `+1` / `-1` | `Objects/sweeper/sweeper.hex` |
+| **洗地车 X40** | `scrubber` | 2 | **456 mm** | `-1` / `-1` | `Objects/scrubber/scrubber.hex` |
+
+不定义 `VEHICLE_SEL` 或值非法时编译直接报错，避免烧错车型。
 
 | 宏 | 默认 | 含义 |
 |----|------|------|
-| `MOTION_TRACK_WIDTH_MM` | **716** | 轮距 mm（洗地车 456、扫地车 716；**新底盘必须实测后改**） |
+| `VEHICLE_SEL` | target Define | `1` = 黄色扫地车（670 mm），`2` = 洗地车 X40（456 mm） |
 | `MOTION_WHEEL_R_M` | 0.0855 | 轮半径 m（满电 171 mm 直径的新胎实测） |
-| `MOTION_DIR_LEFT` / `MOTION_DIR_RIGHT` | `+1` / `-1` | 电机正转 ↔ 车前进的符号（扫地车镜像安装；**洗地车两轮都 `-1`**） |
+| `MOTION_TRACK_WIDTH_MM` | 由 `VEHICLE_SEL` 推导 | 轮距 mm |
+| `MOTION_DIR_LEFT` / `MOTION_DIR_RIGHT` | 由 `VEHICLE_SEL` 推导 | 电机正转 ↔ 车前进的符号 |
 | `MOTION_MAX_OMEGA_RAD_S` | 30.0 | 单轮 ω 硬限幅（30 rad/s ≈ 2.56 m/s） |
-| `MOTION_RAMP_VX_ACC/DEC` | 1.0 / 0.80 | 线速度斜坡 m/s²（与 `car_web` 里那套一致） |
-| `MOTION_RAMP_WZ_ACC/DEC` | 4.0 / 1.5 | 角速度斜坡 rad/s² |
+| `MOTION_RAMP_VX_ACC/DEC` | 1.0 / 2.0 | 线速度斜坡 m/s² |
+| `MOTION_RAMP_WZ_ACC/DEC` | 4.0 / 4.0 | 角速度斜坡 rad/s² |
 | `MOTION_PERIOD_MS` | 20 | 控制周期（= 50 Hz 下发） |
 
 控制链：模式选指令源（HOST=`0x7B` 速度帧 / RC=手柄左摇杆 / PUSH=0）→ 斜坡 `Ramp_Step` →
 逆解 `v_left = vx - wz*L/2`、`v_right = vx + wz*L/2` → `/R` → `ClampF(±30)` → `×DIR` → CAN 下发。
 **急停/停车入口**：任一电机反馈掉线（`CAN_DM_FB_TIMEOUT_MS 2000`）或 PUSH 模式 → 斜坡清零；
-HOST 模式下 `500 ms` 内没收到合法 `0x7F` 心跳或 `0x7B` 速度帧 → 清空速度命令并停车；
-合法的 `0x7B` 本身也会刷新该超时，所以只发速度帧的旧上位机可以正常控制。
+HOST 模式下 `500 ms` 内没收到合法 `0x7F` 心跳 → 清空速度命令并停车；
+`0x7B` 速度帧不会刷新心跳，必须单独持续发送 `0x7F` 心跳。
+驱动器侧同时写 `TIMEOUT=200 ms`（寄存器 `0x09`，单位 50µs，值 `4000`）：STM32 断电或
+CAN 线断开导致连续 200 ms 无控制帧时，驱动器自动退出使能并置 `ERR=0x0D`；STM32 运行中
+检测到 `ERR=0x0D` 且车辆停止时会清该错误并重新使能。该寄存器掉电不保存，固件每次启动都会重写。
 
 两种特殊行为：
 
@@ -370,19 +382,25 @@ A 点动 2 s  7A 01 01 C8 00 00 B2 7D
 # 编译（Keil MDK；UV4 是 GUI，必须 Start-Process -Wait 等它结束）
 $uv   = 'D:\Keil\UV4\UV4.exe'
 $proj = 'D:\github\TB01-CAN-USART\firmware\stm32-chassis-v2\stm32-chassis-v2.uvprojx'
-$log  = 'D:\github\TB01-CAN-USART\firmware\stm32-chassis-v2\build.log'
-$p = Start-Process -FilePath $uv -ArgumentList @('-b','-r',$proj,'-t','chassis-v2','-o',$log) -Wait -PassThru
-"exit=$($p.ExitCode)"; Get-Content $log -Tail 5
+foreach ($t in @('sweeper','scrubber')) {
+    $log = "D:\github\TB01-CAN-USART\firmware\stm32-chassis-v2\build_$t.log"
+    $p = Start-Process -FilePath $uv -ArgumentList @('-b','-r',$proj,'-t',$t,'-o',$log) -Wait -PassThru
+    "$t exit=$($p.ExitCode)"; Get-Content $log -Tail 5
+}
 # 要求: exit=0 且 "0 Error(s), 0 Warning(s)"
 ```
 
-产物：`Objects/chassis-v2/chassis-v2.hex`
-（hex 54297 B MD5 `3C0687EAD7F4F118CF8C3F98B69EEDEB`；镜像 19284 B MD5 `D99B7828F1560BB8D925A7D535904819`；Code 18558 B / RO 558 B / RW 168 B / ZI 2312 B）。
+产物：
+
+- 黄色扫地车：`Objects/sweeper/sweeper.hex`（`VEHICLE_SEL=1`，轮距 670 mm）
+- 洗地车 X40：`Objects/scrubber/scrubber.hex`（`VEHICLE_SEL=2`，轮距 456 mm）
 
 **推荐用脚本烧（会自己回读校验，并处理 NRST 没接的问题）**：
 
 ```powershell
-python tools/flash_hex.py firmware/stm32-chassis-v2/Objects/chassis-v2/chassis-v2.hex
+python tools/flash_hex.py firmware/stm32-chassis-v2/Objects/sweeper/sweeper.hex
+# 或洗地车:
+python tools/flash_hex.py firmware/stm32-chassis-v2/Objects/scrubber/scrubber.hex
 ```
 
 它会做三件事：`program ... verify` → 独立 `dump_image` 回读比 MD5 → 写 AIRCR 软复位启动。
@@ -395,7 +413,7 @@ python tools/flash_hex.py firmware/stm32-chassis-v2/Objects/chassis-v2/chassis-v
 D:\program\xpack-openocd-0.12.0-7\bin\openocd.exe `
   -f interface/cmsis-dap.cfg -f target/stm32f1x.cfg `
   -c "adapter speed 500" `
-  -c "program {D:/github/TB01-CAN-USART/firmware/stm32-chassis-v2/Objects/chassis-v2/chassis-v2.hex} verify" `
+  -c "program {D:/github/TB01-CAN-USART/firmware/stm32-chassis-v2/Objects/sweeper/sweeper.hex} verify" `
   -c "init" -c "mww 0xE000ED0C 0x05FA0004" -c "shutdown"
 ```
 
@@ -517,7 +535,7 @@ PB2 引到了 CN6 排针。复位瞬间 PB2 被拉高会从**内置 SRAM** 启�
 | 电机在线但 `E0`（未使能） | 驱动器 ERR 不是 1：上电顺序/欠压/超压/过温；`0x7C` 帧 `[14]/[15]` 就是 ERR 码（1=使能正常） |
 | 一直 `tx_fail` 涨 | 总线上没人 ACK：波特率不是 1 Mbps、电机 CAN_ID 不对（左 2/右 1）、驱动器没使能或没上电 |
 | 下发速度但车不动、扭矩 ~0 | 命令是否进了 HOST 模式（RC/PUSH 模式下速度帧被拒，看屏幕 `RJ` 是否在涨）；CAN 帧是否真发出去（`0x7C` 的 `tx_fail`） |
-| 车走反了 | 改 `user/motion.h` 的 `MOTION_DIR_LEFT/RIGHT`（扫地车 +1/−1，洗地车两轮都 −1）；**别改 CAN 驱动层** |
+| 车走反了 | 先确认烧的是对应车型 target；方向在 `user/motion.h` 按 `VEHICLE_SEL` 定义（黄色扫地车 +1/−1，洗地车 X40 两轮都 −1）；**别改 CAN 驱动层** |
 
 用 DAPLink 直接读寄存器也很好使（GPIOB 基址 `0x40010C00`）：
 
@@ -533,7 +551,7 @@ GPIOB_IDR  = 0x0000fc10   # 实际电平
 
 ```
 stm32-chassis-v2/
-├── stm32-chassis-v2.uvprojx   单 target: chassis-v2（宏: USE_STDPERIPH_DRIVER）
+├── stm32-chassis-v2.uvprojx   双 target: sweeper(VEHICLE_SEL=1) / scrubber(VEHICLE_SEL=2)
 ├── user/
 │   ├── main.c                 bring-up 主程序（屏幕 8 行 + 模式 + 传感器 + 按键 + 串口）
 │   ├── board.c / board.h      板级：DWT 延时、关 JTAG、未用脚驻留、USART1(收发/发二进制)、按键
@@ -574,7 +592,7 @@ stm32-chassis-v2/
 → **CAN 电机控制（从旧固件 fw-v8.0 移植：达妙速度模式 + 反馈解码 + 斜坡 + 逆解 + PUSH 失能可推行 + 0x7C 状态帧）**
 → **INA226 两路 4-20 mA 液位采集（0x76 帧）** → **两路 MOS 输出（PA2/PA4 → TC4427A，0x75 帧 + 手柄 + 网页，1 s 死人开关）**。
 
-1. **实车标定**：`MOTION_TRACK_WIDTH_MM`（默认 716）、`MOTION_DIR_LEFT/RIGHT`（默认 +1/−1），
+1. **实车标定**：选择 `sweeper`（黄色扫地车 670 mm）或 `scrubber`（洗地车 X40 456 mm）target，
    必要时改 `MOTION_MAX_OMEGA_RAD_S`；标定宏都在 `user/motion.h`，方法见 §1.4
 2. **CH554G 侧固件**：USB 主机读接收器 15 字节报告 → 串口 115200 原样转发（见 §1.3 的三条约定；
    固件源码已写好放在 `firmware/ch554-gamepad/`，但现场一直没有输出，排查记录见那里的 README）

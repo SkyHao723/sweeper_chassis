@@ -41,7 +41,7 @@
  *   2) 上位机发功能帧: 7A 02 <mode> 00 00 00 <bcc> 7D
  *      上位机控制 7A 02 00 00 00 00 78 7D
  *      推行       7A 02 02 00 00 00 7A 7D
- *   3) 上位机链路看门狗: 7F 心跳或 7B 速度帧都会刷新, 500ms 收不到任一合法帧直接停车
+ *   3) 上位机心跳: 7F <seq> <bcc> 7D, 500ms 收不到心跳直接停车
   *
   * 上行 (都走 USART1):
   *   0x7E 32 字节遥测: 模式/速度指令/加速度/角速度/IMU 温度/湿度/AHT20 温度/统计 (telemetry.h)
@@ -342,7 +342,7 @@ static void Show_BoardInfo(uint8_t oled_ok)
     Board_UartSend(" %\r\n");
     Board_UartSend("KEY    = PA15: press to switch mode\r\n");
     Board_UartSend("UART   = speed 7B 11B / mode 7A 02 <mode> / hb 7F 4B\r\n");
-    Board_UartSend("WATCHDOG = no 7F heartbeat or 7B speed > 500 ms -> immediate stop\r\n");
+    Board_UartSend("WATCHDOG = no heartbeat > 500 ms -> immediate stop\r\n");
     Board_UartSend("UPLINK = tel 32B + motor 24B @20Hz + batt 16B @4Hz\r\n");
     Board_UartSend("CAN    = 1Mbps PA12=TX PA11=RX, DM speed mode\r\n");
     Board_UartSend("MOTOR  = left ID2/MST0x12, right ID1/MST0x11\r\n");
@@ -356,7 +356,7 @@ static void Show_BoardInfo(uint8_t oled_ok)
         return;
     }
 
-    Ssd1306_ShowLine(0, "TB01 CHASSIS V2");
+    Ssd1306_ShowLine(0, MOTION_VEHICLE_NAME);
 }
 
 /* 模式切换时打一行日志 */
@@ -425,6 +425,8 @@ int main(void)
     uint16_t rx_count;
     uint16_t rj_count;
     uint8_t can_ok;
+    uint8_t motor_disabled;
+    uint8_t motor_comm_loss;
     uint32_t now_ms;
     Telemetry_MotorData motor;
     Telemetry_BatteryData battery;
@@ -479,7 +481,7 @@ int main(void)
     /* 电机 / CAN 自检结果 */
     Board_UartSend("[can] init=");
     Board_UartSend((can_ok != 0u) ? "OK" : "FAIL");
-    Board_UartSend(" ctrl_mode=VELOCITY(3) enable sent, fb=");
+    Board_UartSend(" ctrl_mode=VELOCITY(3) timeout=200ms enable sent, fb=");
     Board_UartSendU32(CanDm_FbCount());
     Board_UartSend(" tx_fail=");
     Board_UartSendU32(CanDm_TxFailCount());
@@ -488,7 +490,12 @@ int main(void)
     Board_UartSendU32(CAN_DM_LEFT_CAN_ID);
     Board_UartSend(" / MST 0x12, right=ID ");
     Board_UartSendU32(CAN_DM_RIGHT_CAN_ID);
-    Board_UartSend(" / MST 0x11, ramp VX 1.0/0.8 m/s^2\r\n");
+    Board_UartSend(" / MST 0x11, ramp VX 1.0/2.0 WZ 4.0/4.0\r\n");
+    Board_UartSend("[vehicle] ");
+    Board_UartSend(MOTION_VEHICLE_NAME);
+    Board_UartSend(" track=");
+    Board_UartSendU32(MOTION_TRACK_WIDTH_MM);
+    Board_UartSend(" mm\r\n");
 
     /* 上电默认模式: 灯色 + 屏幕 + 一行日志 */
     old_mode = Mode_Get();
@@ -506,7 +513,7 @@ int main(void)
         tick++;
         now_ms = tick * TICK_MS;
 
-        /* ---- 链路超时检查 (在收本拍字节之前先看上一帧 7F/7B 是否过期) ---- */
+        /* ---- 心跳超时检查 (在收本拍字节之前先看上一帧心跳是否过期) ---- */
         Proto_Tick(now_ms);
 
         /* ---- 收上位机串口数据 (每次最多 128 字节, 不阻塞)
@@ -533,13 +540,20 @@ int main(void)
             Motion_Tick(now_ms);
         }
 
-        /* ---- 上电补初始化: 驱动器可能比 STM32 晚就绪, 启动时写入的速度模式/使能帧会被静默丢掉。
-               前 10 秒内, 至少一台电机有反馈且仍有电机处于失能(ERR=0), 同时车辆处于停止状态时,
-               每秒补发一次模式+使能, 解决整车断电重启后需要再按复位才能动的问题。 ---- */
-        if ((now_ms < 10000u) && (Mode_Get() == MODE_HOST) &&
+        /* ---- 电机补初始化:
+               1) 上电前 10 秒: 驱动器可能比 STM32 晚就绪, 启动时写入的速度模式/使能帧会被静默丢掉。
+                  至少一台电机有反馈且仍有电机失能(ERR=0)时, 每秒补发一次模式+使能;
+               2) 任意时刻: 驱动器因 CAN 超时进入通讯丢失保护(ERR=0x0D)时, 车辆停稳后补发清错+使能,
+                  让系统在 STM32 不复位的情况下恢复。
+               都只在车辆停止状态执行, 避免运动中突然重新使能。 ---- */
+        motor_disabled = (uint8_t)((CanDm_GetState(0u)->err == CAN_DM_ERR_DISABLED) ||
+                                   (CanDm_GetState(1u)->err == CAN_DM_ERR_DISABLED));
+        motor_comm_loss = (uint8_t)((CanDm_GetState(0u)->err == CAN_DM_ERR_COMM_LOSS) ||
+                                    (CanDm_GetState(1u)->err == CAN_DM_ERR_COMM_LOSS));
+        if ((Mode_Get() == MODE_HOST) &&
             (Motion_PushMode() == 0u) &&
             ((CanDm_Online(0u) != 0u) || (CanDm_Online(1u) != 0u)) &&
-            ((CanDm_GetState(0u)->err == 0u) || (CanDm_GetState(1u)->err == 0u)) &&
+            (((now_ms < 10000u) && (motor_disabled != 0u)) || (motor_comm_loss != 0u)) &&
             ((now_ms - last_motor_reinit_ms) >= 1000u))
         {
             Motion_GetCmd(&boot_vx, &boot_wz);

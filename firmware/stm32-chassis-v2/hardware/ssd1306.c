@@ -1,5 +1,6 @@
 #include "stm32f10x.h"
 #include "board.h"
+#include "Delay.h"
 #include "softi2c.h"
 #include "ssd1306.h"
 
@@ -15,6 +16,12 @@
 #define SSD_I2C_ADDRESS 0x78 /* 0x3C << 1 */
 #define SSD_PAGE_COUNT 8
 #define SSD_COLUMN_COUNT 128
+
+/* OLED 模块上电后需要等内部复位和电荷泵稳定, 且第一次 I2C 探测可能不应答;
+   这里统一做上电延时 + 多次探测重试, 避免没插屏/上电慢时一次失败就永久黑屏。 */
+#define SSD_POWER_ON_DELAY_MS 150u
+#define SSD_INIT_RETRY_COUNT 10u
+#define SSD_INIT_RETRY_DELAY_MS 20u
 
 /* --------------------------- SSD1306 命令/数据 --------------------------- */
 
@@ -137,28 +144,45 @@ uint8_t Ssd1306_Init(void)
         0x81, 0x7F, 0xA1, 0xA6, 0xA8, 0x3F, 0xA4, 0xD3,
         0x00, 0xD5, 0xF0, 0xD9, 0x22, 0xDA, 0x12, 0xDB,
         0x20, 0x8D, 0x14, 0xAF};
+    uint8_t attempt;
     uint8_t index;
+    uint8_t ok;
 
-    /* 总线初始化(PB8/PB9 开漏 + 上拉空闲), 总线可能被卡住就先复位一下 */
+    /* 等 OLED 上电稳定后再初始化总线 */
+    Delay_ms(SSD_POWER_ON_DELAY_MS);
     SoftI2c_Init();
-    SoftI2c_BusReset();
 
-    if (Ssd1306_Probe() == 0)
+    for (attempt = 0u; attempt < SSD_INIT_RETRY_COUNT; attempt++)
     {
-        return 0; /* 没应答: 不继续发初始化命令, 交给上层显示报错 */
-    }
+        /* 总线可能被从机卡住, 每次探测前先复位一下 */
+        SoftI2c_BusReset();
 
-    for (index = 0; index < (uint8_t)sizeof(commands); index++)
-    {
-        if (Ssd_WriteCommand(commands[index]) != 0)
+        if (Ssd1306_Probe() != 0)
         {
-            return 0;
+            ok = 1u;
+            for (index = 0; index < (uint8_t)sizeof(commands); index++)
+            {
+                if (Ssd_WriteCommand(commands[index]) != 0)
+                {
+                    ok = 0u;
+                    break;
+                }
+            }
+
+            if (ok != 0u)
+            {
+                Ssd1306_Clear();
+                return 1;
+            }
+        }
+
+        if ((uint8_t)(attempt + 1u) < SSD_INIT_RETRY_COUNT)
+        {
+            Delay_ms(SSD_INIT_RETRY_DELAY_MS);
         }
     }
 
-    Ssd1306_Clear();
-
-    return 1;
+    return 0; /* 多次重试仍无应答: 可能没插屏/地址错/上拉缺失 */
 }
 
 void Ssd1306_Clear(void)

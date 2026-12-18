@@ -18,18 +18,38 @@
   *   v_right = vx + wz * (TRACK/2)
   *   omega   = v / R * DIR      (DIR 处理镜像安装/落地方向)
   *
-  * ★ 需要按实际底盘标定的两个参数 (都在本文件顶部, 改完重新编译):
-  *   MOTION_TRACK_WIDTH_MM  轮距 (旧扫地车 716, 洗地车 456, 新底盘待测)
-  *   MOTION_DIR_LEFT/RIGHT  电机正转对应车前进的方向系数 (+1 / -1)
+  * ★ 车型由 Keil target 的 VEHICLE_SEL 编译宏选择 (见本文件顶部):
+  *   1 = 黄色扫地车, 轮距 670 mm, 左 +1 / 右 -1
+  *   2 = 洗地车 X40, 轮距 456 mm, 左 -1 / 右 -1
   *   验证方法: HOST 模式发 vx>0, 看两轮是否都向前; 不向前就把对应 DIR 取反。
   ******************************************************************************
   */
 
 /* ------------------------------ 可标定参数 ---------------------------- */
 
-/* 轮距 (mm)。可用工程 Define 覆盖, 默认旧扫地车 716 */
-#ifndef MOTION_TRACK_WIDTH_MM
-#define MOTION_TRACK_WIDTH_MM 716
+/* 车型选择: 在 Keil target 的 C/C++ Define 里设置 VEHICLE_SEL
+   1 = 黄色扫地车 (sweeper, 轮距 670 mm)
+   2 = 洗地车 X40 (scrubber, 轮距 456 mm) */
+#ifndef VEHICLE_SEL
+#error "未指定车型: 请在 Keil target 的 C/C++ Define 里设置 VEHICLE_SEL=1(黄色扫地车) 或 VEHICLE_SEL=2(洗地车X40)"
+#endif
+
+#if (VEHICLE_SEL == 1)
+#define MOTION_VEHICLE_NAME     "YELLOW SWEEPER"
+#define MOTION_TRACK_WIDTH_MM   670
+#define MOTION_DIR_LEFT         (+1.0f)
+#define MOTION_DIR_RIGHT        (-1.0f)
+#elif (VEHICLE_SEL == 2)
+#define MOTION_VEHICLE_NAME     "SCRUBBER X40"
+#define MOTION_TRACK_WIDTH_MM   456
+#define MOTION_DIR_LEFT         (-1.0f)
+#define MOTION_DIR_RIGHT        (-1.0f)
+#else
+#error "VEHICLE_SEL 非法: 只能是 1(黄色扫地车) 或 2(洗地车X40)"
+#endif
+
+#if (MOTION_TRACK_WIDTH_MM < 200) || (MOTION_TRACK_WIDTH_MM > 2000)
+#error "轮距超出合理范围 (200~2000 mm), 检查车型定义"
 #endif
 
 /* 轮半径 (m): 171 mm 轮径 -> 0.0855 */
@@ -38,19 +58,13 @@
 /* 单轮角速度上限 rad/s (= 2.565 m/s), 与旧底盘固件一致 */
 #define MOTION_MAX_OMEGA_RAD_S  30.0f
 
-/* 电机安装方向系数: 正 ω (下发值 * DIR) 应让车向"指令前进方向"走。
-   旧扫地车: 左 +1 / 右 -1 (右轮镜像安装); 洗地车是两轮都 -1。
-   新底盘实测后按需修改。 */
-#define MOTION_DIR_LEFT         (+1.0f)
-#define MOTION_DIR_RIGHT        (-1.0f)
-
 /* ------------------------------ 缓起缓停 ------------------------------ */
 /* 与旧底盘固件 fw-v8.0 / car_web 保持一致的数值 */
 #define MOTION_RAMP_ENABLE      1
 #define MOTION_RAMP_VX_ACC      1.0f    /* m/s^2 */
-#define MOTION_RAMP_VX_DEC      0.80f   /* m/s^2 */
+#define MOTION_RAMP_VX_DEC      2.0f    /* m/s^2 */
 #define MOTION_RAMP_WZ_ACC      4.0f    /* rad/s^2 */
-#define MOTION_RAMP_WZ_DEC      1.5f    /* rad/s^2 */
+#define MOTION_RAMP_WZ_DEC      4.0f    /* rad/s^2 */
 
 /* ------------------------------ 控制周期 ------------------------------ */
 #define MOTION_PERIOD_MS        20u

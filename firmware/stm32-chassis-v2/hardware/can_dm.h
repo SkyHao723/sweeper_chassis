@@ -31,8 +31,12 @@
   *     左轮 = CAN_ID 2 / MST_ID 0x12     右轮 = CAN_ID 1 / MST_ID 0x11
   *   达妙出厂默认 1 号板是"右轮", 这里做了交换, 所以 CAN_DM_LEFT_* 是 2。
   *
-  * ★ PUSH(推行)模式: 先在速度模式下按减速斜坡降到 0, 再切到 MIT 模式并
-  *   持续下发 0 扭矩(Kp=Kd=0, t_ff=0), 电机不输出力矩, 可以人工推车。
+ * ★ PUSH(推行)模式: 先在速度模式下按减速斜坡降到 0, 再切到 MIT 模式并
+ *   持续下发 0 扭矩(Kp=Kd=0, t_ff=0), 电机不输出力矩, 可以人工推车。
+ *
+ * ★ 安全: 收到合法控制帧后重新计时；超过 TIMEOUT 寄存器时间没收到控制帧,
+ *   驱动器自动退出使能并置 ERR=0x0D(通讯丢失)。TIMEOUT 掉电不保存, 本模块
+ *   每次启动都写 200ms(4000 × 50us), 容忍 OLED 刷屏等阻塞造成的短暂丢帧。
   ******************************************************************************
   */
 
@@ -57,11 +61,19 @@
 /* 寄存器与命令字 */
 #define CAN_DM_PARAM_ID      0x7FFu
 #define CAN_DM_RID_CTRL_MODE 0x0Au
+#define CAN_DM_RID_TIMEOUT   0x09u
 #define CAN_DM_MODE_VELOCITY 3u
 #define CAN_DM_MODE_MIT      1u
+#define CAN_DM_TIMEOUT_MS    200u
+#define CAN_DM_TIMEOUT_COUNTS (CAN_DM_TIMEOUT_MS * 20u)
 #define CAN_DM_CMD_ENABLE    0xFCu
 #define CAN_DM_CMD_DISABLE   0xFDu
 #define CAN_DM_CMD_CLEAR_ERR 0xFBu
+
+/* 反馈帧 ERR 字段常用值 */
+#define CAN_DM_ERR_DISABLED  0x00u
+#define CAN_DM_ERR_ENABLED   0x01u
+#define CAN_DM_ERR_COMM_LOSS 0x0Du
 
 typedef struct
 {
@@ -97,7 +109,7 @@ void CanDm_SendClearErr(uint8_t index);
 /* 写一个 uint32 寄存器; float 寄存器请先自己转成位型 */
 void CanDm_ParamWrite(uint8_t index, uint8_t rid, uint32_t value);
 
-/* 启动序列: 写 CTRL_MODE=3 (速度模式) + 使能, 各试 3 次 (阻塞约 180 ms) */
+/* 启动序列: 写 CTRL_MODE=3 (速度模式) + TIMEOUT=200ms + 清理通讯丢失错误 + 使能 */
 void CanDm_Startup(void);
 
 /* 状态查询 */

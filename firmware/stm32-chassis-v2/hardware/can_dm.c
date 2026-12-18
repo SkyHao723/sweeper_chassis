@@ -361,15 +361,31 @@ void CanDm_Startup(void)
     uint8_t index;
     uint8_t attempt;
 
-    /* 写控制模式 = 速度模式 (掉电不保存, 每次上电都要写) */
+    /* 写控制模式 = 速度模式 + CAN 通讯超时 = 200ms (掉电不保存, 每次上电都要写)。
+       TIMEOUT 单位 50us, 200ms = 4000。控制帧 20ms 一帧, 200ms 允许连续丢约 10 帧,
+       给软件 I2C 刷 OLED 留出余量; 超过后驱动器自动退出使能并置 ERR=0x0D。 */
     for (attempt = 0; attempt < 3u; attempt++)
     {
         for (index = 0; index < CAN_DM_MOTOR_COUNT; index++)
         {
             CanDm_ParamWrite(index, CAN_DM_RID_CTRL_MODE, CAN_DM_MODE_VELOCITY);
+            Delay_ms(2);
+            CanDm_ParamWrite(index, CAN_DM_RID_TIMEOUT, CAN_DM_TIMEOUT_COUNTS);
+            Delay_ms(2);
         }
         Delay_ms(30);
     }
+
+    /* 驱动器之前因 CAN 超时进入通讯丢失保护(ERR=0x0D)时, 必须先清除该错误
+       才能重新使能; 过温/过流等其它故障不在这里自动清, 避免掩盖硬件问题。 */
+    for (index = 0; index < CAN_DM_MOTOR_COUNT; index++)
+    {
+        if (s_state[index].err == CAN_DM_ERR_COMM_LOSS)
+        {
+            CanDm_SendClearErr(index);
+        }
+    }
+    Delay_ms(10);
 
     /* 先发两帧 0 速度再使能: 避免复位/重新使能那一刻带旧速度冲出去 */
     for (index = 0; index < CAN_DM_MOTOR_COUNT; index++)
@@ -408,7 +424,7 @@ uint8_t CanDm_Enabled(uint8_t index)
     {
         return 0u;
     }
-    return (s_state[index].err == 1u) ? 1u : 0u;
+    return (s_state[index].err == CAN_DM_ERR_ENABLED) ? 1u : 0u;
 }
 
 uint32_t CanDm_FbAgeMs(uint8_t index, uint32_t now_ms)
