@@ -14,7 +14,7 @@
   * 调试串口        PA9/PA10    USART1_TX/RX -> CH343P -> USB
   * USB 主机        PA11/PA12   USB_DM/DP (OTG FS)，PA8=USB_EN 接手柄接收器
   * CAN1            PB9/PB8     CAN1_TX/RX (需 AFIO CAN1 重映射)，控制轮子
-  * I2C1            PB6/PB7     SCL/SDA，ICM-42670-P + AHT20 (硬件 I2C1)
+  * I2C1            PB6/PB7     SCL/SDA，ICM-42670-P + AHT20 (软件 I2C1)
   * 屏幕 (I2C2)     PB10/PB11   SCL/SDA，外接小屏 (软件 I2C)
   * UART5/RS485     PC12/PD2    UART5_TX/RX，PB3=RS485_EN
   * RGB 灯          PB5         XL-5050 (WS2812 单线协议)
@@ -51,7 +51,7 @@
 #define BOARD_CAN1_TX_PIN GPIO_Pin_9
 #define BOARD_CAN1_RX_PIN GPIO_Pin_8
 
-/* 硬件 I2C1: PB6=SCL, PB7=SDA (IMU + AHT20) */
+/* 软件 I2C1: PB6=SCL, PB7=SDA (IMU + AHT20) */
 #define BOARD_I2C1_PORT GPIOB
 #define BOARD_I2C1_GPIO_CLK RCC_APB2Periph_GPIOB
 #define BOARD_I2C1_CLK RCC_APB1Periph_I2C1

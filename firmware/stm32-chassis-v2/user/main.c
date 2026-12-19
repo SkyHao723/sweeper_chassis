@@ -7,6 +7,7 @@
 #include "proto.h"
 #include "icm42670.h"
 #include "aht20.h"
+#include "i2c1.h"
 #include "telemetry.h"
 #include "coulomb.h"
 #include "can_dm.h"
@@ -49,8 +50,8 @@
   *   0x74 16 字节电池: 电压/电流/容量/电量, 来自库仑计, 4Hz (telemetry.h)
   *
   * 传感器:
-  *   ICM-42670-P  硬件 I2C1 (PB6=SCL, PB7=SDA)  加速度 ±4g / 陀螺 ±1000dps @200Hz
-  *   AHT20        硬件 I2C1 (PB6=SCL, PB7=SDA)  与 IMU 共总线, 500ms 采一次
+  *   ICM-42670-P  软件 I2C1 (PB6=SCL, PB7=SDA, 约100kHz)  加速度 ±4g / 陀螺 ±1000dps @200Hz
+  *   AHT20        软件 I2C1 (PB6=SCL, PB7=SDA, 约100kHz)  与 IMU 共总线, 500ms 采一次
   *   SSD1306      软件 I2C  (PB10=SCL, PB11=SDA) 外接小屏
  *
   * 库仑计:
@@ -347,8 +348,8 @@ static void Show_BoardInfo(uint8_t oled_ok)
     Board_UartSend("UPLINK = tel 32B + motor 24B @20Hz + batt 16B @4Hz\r\n");
     Board_UartSend("CAN    = 1Mbps PB9=TX PB8=RX (remap), DM speed mode\r\n");
     Board_UartSend("MOTOR  = left ID2/MST0x12, right ID1/MST0x11\r\n");
-    Board_UartSend("IMU    = ICM-42670-P on hardware I2C1 (PB6/PB7)\r\n");
-    Board_UartSend("AHT20  = on hardware I2C1 (PB6/PB7), 500ms sample\r\n");
+    Board_UartSend("IMU    = ICM-42670-P on software I2C1 (PB6/PB7)\r\n");
+    Board_UartSend("AHT20  = on software I2C1 (PB6/PB7), 500ms sample\r\n");
     Board_UartSend("USB    = host PA11/PA12, EN PA8; RS485 UART5 PC12/PD2 PB3 EN\r\n");
     Board_UartSend("BATT   = coulomb meter on USART2 PA3 RX, 125000 8N1, 10B frame\r\n");
     Board_UartSend("\r\n");
@@ -410,6 +411,7 @@ int main(void)
     uint32_t tick = 0;
     uint32_t run_count = 0;
     uint32_t last_motor_reinit_ms = 0;
+    uint32_t last_sensor_retry_ms = 0;
     int16_t boot_vx;
     int16_t boot_wz;
 
@@ -443,7 +445,8 @@ int main(void)
     Coulomb_Init();        /* USART2 PA3: 库仑计 125000 8N1 */
 
     Ws2812_Init();
-    /* OLED 走 PB10/PB11 软件 I2C; AHT20 与 IMU 走 PB6/PB7 硬件 I2C1 */
+    /* OLED 走 PB10/PB11 软件 I2C; AHT20 与 IMU 走 PB6/PB7 软件 I2C1 */
+    (void)I2c1_Init();
     oled_ok = Ssd1306_Init();
     aht_ok = Aht20_Init();
     imu_ok = Icm42670_Init();
@@ -566,6 +569,20 @@ int main(void)
                 last_motor_reinit_ms = now_ms;
                 Board_UartSend("[motor] boot re-init\r\n");
                 CanDm_Startup();
+            }
+        }
+
+        /* ---- 传感器上电未就绪/掉线时，每 5 秒重新探测一次 ---- */
+        if ((now_ms - last_sensor_retry_ms) >= 5000u)
+        {
+            last_sensor_retry_ms = now_ms;
+            if (imu_last_ok == 0u)
+            {
+                (void)Icm42670_Init();
+            }
+            if (Aht20_IsOk() == 0u)
+            {
+                (void)Aht20_Init();
             }
         }
 
