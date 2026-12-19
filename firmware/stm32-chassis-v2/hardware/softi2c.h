@@ -6,14 +6,13 @@
   * @file    softi2c.h
   * @brief   软件模拟 I2C 总线 (多总线, 主机模式)
   *
-  * 为什么用软件 I2C:
-  *   STM32F103 的 I2C2 只在 PB10/PB11 (这两个脚已保留未用),
-  *   PB8/PB9 其实是 I2C1 的重映射脚 —— 硬件 I2C1 留给 IMU (PB6/PB7),
-  *   所以显示/AHT20 这条总线就用软件模拟, 引脚随便挑。
+  * 新板 (STM32F105RBT6):
+  *   硬件 I2C1 PB6/PB7 留给 ICM-42670-P + AHT20；
+  *   外接小屏用 I2C2 引脚 PB10/PB11，这里继续用软件 I2C 驱动 SSD1306。
   *
   * 现在一共两条软件 I2C:
-  *   总线 0 (MAIN)   PB8=SCL PB9=SDA    SSD1306(0x3C) + AHT20(0x38)
-  *   总线 1 (SENSOR) PA0=SCL PA1=SDA    原 INA226 液位计, 现保留未用
+  *   总线 0 (MAIN)   PB10=SCL PB11=SDA  SSD1306(0x3C), 外接小屏
+  *   总线 1 (SENSOR) PA0=SCL PA1=SDA    旧板液位计遗留，新板未使用
   *
   * 两种输出模式 (每条总线自己选):
   *   开漏 (总线 0): 配成 Out_OD, 外部必须有上拉 (屏/AHT20 模块自带 4.7k)。
@@ -30,19 +29,19 @@
 #include "stm32f10x.h"
 
 /* 半周期延时(CPU 周期数), 72MHz 下 1 周期 = 13.89ns
-   总线 0: 200  -> 半周期 2.8us, SCL ≈ 180kHz (屏和 AHT20 有 4.7k 上拉)
+   总线 0: 200  -> 半周期 2.8us, SCL ≈ 180kHz (屏幕模块有 4.7k 上拉)
    总线 1: 1500 -> 半周期 21us,  SCL ≈ 24kHz (靠内部 40k 上拉, 慢一点稳) */
 #define SOFTI2C_MAIN_HALF_DELAY 200u
 #define SOFTI2C_SENSOR_HALF_DELAY 1500u
 
 /* 总线编号 */
-#define SOFTI2C_BUS_MAIN 0u   /* PB8/PB9: 显示屏 + AHT20 */
+#define SOFTI2C_BUS_MAIN 0u   /* PB10/PB11: 外接显示屏 */
 #define SOFTI2C_BUS_SENSOR 1u /* PA0/PA1: 原 INA226, 现未用 */
 #define SOFTI2C_BUS_COUNT 2u
 
 /* ---------------------- 总线 0 的老接口 (保持不变) ---------------------- */
 
-/* 把 PB8/PB9 配成开漏, 并给总线一个空闲状态(两根都释放) */
+/* 把 PB10/PB11 配成开漏, 并给总线一个空闲状态(两根都释放) */
 void SoftI2c_Init(void);
 
 /* 总线复位: 如果从机卡住把 SDA 拉低, 打 9 个时钟再发 STOP 把它放出来 */

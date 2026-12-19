@@ -8,8 +8,8 @@
   * @brief   软件模拟 I2C (主机模式) —— 支持多条总线
   *
   * 总线表:
-  *   0  MAIN    PB8=SCL PB9=SDA   开漏,   180kHz   SSD1306 + AHT20
-  *   1  SENSOR  PA0=SCL PA1=SDA   准双向, 24kHz    原 INA226 液位计, 现未用
+  *   0  MAIN    PB10=SCL PB11=SDA 开漏,   180kHz   SSD1306 (外接 I2C2 小屏)
+  *   1  SENSOR  PA0=SCL PA1=SDA   准双向, 24kHz    原 INA226 液位计, 旧板遗留未用
   *
   * 所有底层函数都收一个 const Si2c_Config*, 没有"当前总线"这种全局状态,
   * 两条总线可以随便交替访问, 不会因为忘记切回来而写错屏。
@@ -27,8 +27,8 @@ typedef struct
 } Si2c_Config;
 
 static const Si2c_Config s_bus[SOFTI2C_BUS_COUNT] = {
-    /* 0 MAIN: PB8/PB9, 开漏, 外部 4.7k 上拉 */
-    {GPIOB, 8u, 9u, RCC_APB2Periph_GPIOB, SOFTI2C_MAIN_HALF_DELAY, 0u},
+    /* 0 MAIN: PB10/PB11, 开漏, 屏幕模块外部 4.7k 上拉 */
+    {BOARD_SCREEN_I2C_PORT, 10u, 11u, BOARD_SCREEN_I2C_CLK, SOFTI2C_MAIN_HALF_DELAY, 0u},
     /* 1 SENSOR: PA0/PA1, 准双向, 靠内部 40k 上拉也能跑 */
     {GPIOA, 0u, 1u, RCC_APB2Periph_GPIOA, SOFTI2C_SENSOR_HALF_DELAY, 1u},
 };

@@ -12,8 +12,7 @@
   *   把收到的 10 字节当作一帧。中断里只做搬运, 校验和解码放主循环。
   *
   * 引脚: PA3 = USART2_RX (默认映射, 不需要 remap)。
-  *       注意 USART2_TX 是 PA2, 该脚保留为安全低电平, 所以这里只开 RX,
-  *       绝不配置 PA2 或打开 USART2 发送。
+  *       只配置 USART2_RX(PA3)；PA2(USART2_TX) 是新板外接排针，本模块不动它。
   * 时钟: USART2 在 APB1 = 36MHz, 36e6/(16*125000) = 18 整除, 波特率误差 0。
   ******************************************************************************
   */
@@ -174,7 +173,7 @@ void Coulomb_Init(void)
     gpio.GPIO_Speed = GPIO_Speed_50MHz;
     GPIO_Init(GPIOA, &gpio);
 
-    /* 只开接收: PA2 保留为安全低电平, 不配成 USART2_TX */
+    /* 只开接收, 不配置 PA2/USART2_TX */
     usart.USART_BaudRate = COULOMB_BAUD_RATE;
     usart.USART_WordLength = USART_WordLength_8b;
     usart.USART_StopBits = USART_StopBits_1;

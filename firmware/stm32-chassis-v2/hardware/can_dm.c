@@ -1,4 +1,5 @@
 #include "stm32f10x.h"
+#include "board.h"
 #include "can_dm.h"
 #include "Delay.h"
 
@@ -151,17 +152,20 @@ uint8_t CanDm_Init(void)
     CAN_InitTypeDef can;
     CAN_FilterInitTypeDef filter;
 
-    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA, ENABLE);
+    RCC_APB2PeriphClockCmd(BOARD_CAN1_CLK | RCC_APB2Periph_AFIO, ENABLE);
     RCC_APB1PeriphClockCmd(RCC_APB1Periph_CAN1, ENABLE);
 
-    gpio.GPIO_Pin = GPIO_Pin_12;                /* CAN1_TX */
+    /* 新板 CAN1 重映射到 PB9=TX / PB8=RX (旧板是 PA12/PA11) */
+    GPIO_PinRemapConfig(GPIO_Remap1_CAN1, ENABLE);
+
+    gpio.GPIO_Pin = BOARD_CAN1_TX_PIN;          /* PB9 = CAN1_TX */
     gpio.GPIO_Mode = GPIO_Mode_AF_PP;
     gpio.GPIO_Speed = GPIO_Speed_50MHz;
-    GPIO_Init(GPIOA, &gpio);
+    GPIO_Init(BOARD_CAN1_PORT, &gpio);
 
-    gpio.GPIO_Pin = GPIO_Pin_11;                /* CAN1_RX */
+    gpio.GPIO_Pin = BOARD_CAN1_RX_PIN;          /* PB8 = CAN1_RX */
     gpio.GPIO_Mode = GPIO_Mode_IPU;
-    GPIO_Init(GPIOA, &gpio);
+    GPIO_Init(BOARD_CAN1_PORT, &gpio);
 
     CAN_DeInit(CAN1);
     CAN_StructInit(&can);

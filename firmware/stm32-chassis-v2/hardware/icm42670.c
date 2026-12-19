@@ -1,11 +1,12 @@
 #include "stm32f10x.h"
 #include "board.h"
+#include "i2c1.h"
 #include "icm42670.h"
 
 /**
   ******************************************************************************
   * @file    icm42670.c
-  * @brief   ICM-42670-P 驱动 (硬件 I2C1, PB6/PB7, 400kHz 主机轮询)
+  * @brief   ICM-42670-P 驱动 (硬件 I2C1, PB6/PB7, 400kHz 主机轮询, 与 AHT20 共总线)
   *
   * 关键寄存器:
   *   0x75 WHO_AM_I        固定 0x67
@@ -23,12 +24,6 @@
   ******************************************************************************
   */
 
-#define ICM_I2C I2C1
-#define ICM_I2C_CLK RCC_APB1Periph_I2C1
-#define ICM_GPIO_CLK RCC_APB2Periph_GPIOB
-#define ICM_SCL_PIN GPIO_Pin_6
-#define ICM_SDA_PIN GPIO_Pin_7
-
 #define ICM_REG_WHO_AM_I 0x75u
 #define ICM_REG_PWR_MGMT0 0x1Fu
 #define ICM_REG_GYRO_CONFIG0 0x20u
@@ -45,172 +40,19 @@
 #define ICM_ACCEL_CONFIG0_VAL 0x46u /* 010(±4g) << 5 | 6(200Hz) */
 #define ICM_GYRO_CONFIG0_VAL 0x26u  /* 001(±1000dps) << 5 | 6(200Hz) */
 
-/* I2C 等待超时(循环次数)。I2C 卡死时不能死等, 要让上层继续跑 */
-#define ICM_TIMEOUT 20000u
-
 static uint8_t s_addr;
 static uint8_t s_who_am_i;
-
-/* ------------------------------ I2C 底层 ------------------------------ */
-
-static uint8_t Icm_WaitFlag(uint32_t flag, FlagStatus status)
-{
-    uint32_t guard = 0;
-
-    while (I2C_GetFlagStatus(ICM_I2C, flag) != status)
-    {
-        guard++;
-        if (guard > ICM_TIMEOUT)
-        {
-            return 0;
-        }
-    }
-    return 1;
-}
-
-static void Icm_I2cInit(void)
-{
-    GPIO_InitTypeDef gpio;
-    I2C_InitTypeDef i2c;
-
-    RCC_APB2PeriphClockCmd(ICM_GPIO_CLK | RCC_APB2Periph_AFIO, ENABLE);
-    RCC_APB1PeriphClockCmd(ICM_I2C_CLK, ENABLE);
-
-    /* PB6/PB7 = 复用开漏 (AF_OD); F103 的 I2C 引脚必须开漏 + 外部上拉 */
-    gpio.GPIO_Pin = ICM_SCL_PIN | ICM_SDA_PIN;
-    gpio.GPIO_Mode = GPIO_Mode_AF_OD;
-    gpio.GPIO_Speed = GPIO_Speed_50MHz;
-    GPIO_Init(GPIOB, &gpio);
-
-    I2C_DeInit(ICM_I2C);
-    i2c.I2C_Mode = I2C_Mode_I2C;
-    i2c.I2C_DutyCycle = I2C_DutyCycle_2;
-    i2c.I2C_OwnAddress1 = 0x00;
-    i2c.I2C_Ack = I2C_Ack_Enable;
-    i2c.I2C_AcknowledgedAddress = I2C_AcknowledgedAddress_7bit;
-    i2c.I2C_ClockSpeed = 400000; /* 400kHz 快速模式 */
-    I2C_Init(ICM_I2C, &i2c);
-    I2C_Cmd(ICM_I2C, ENABLE);
-}
 
 /* 写一个寄存器 */
 static uint8_t Icm_WriteReg(uint8_t reg, uint8_t value)
 {
-    if (Icm_WaitFlag(I2C_FLAG_BUSY, RESET) == 0)
-    {
-        return 0;
-    }
-
-    I2C_GenerateSTART(ICM_I2C, ENABLE);
-    if (Icm_WaitFlag(I2C_FLAG_SB, SET) == 0)
-    {
-        return 0;
-    }
-
-    I2C_Send7bitAddress(ICM_I2C, (uint8_t)(s_addr << 1), I2C_Direction_Transmitter);
-    if (Icm_WaitFlag(I2C_FLAG_ADDR, SET) == 0)
-    {
-        return 0;
-    }
-    (void)I2C_ReadRegister(ICM_I2C, I2C_Register_SR1);
-    (void)I2C_ReadRegister(ICM_I2C, I2C_Register_SR2);
-
-    if (Icm_WaitFlag(I2C_FLAG_TXE, SET) == 0)
-    {
-        return 0;
-    }
-    I2C_SendData(ICM_I2C, reg);
-
-    if (Icm_WaitFlag(I2C_FLAG_TXE, SET) == 0)
-    {
-        return 0;
-    }
-    I2C_SendData(ICM_I2C, value);
-
-    if (Icm_WaitFlag(I2C_FLAG_BTF, SET) == 0)
-    {
-        return 0;
-    }
-    I2C_GenerateSTOP(ICM_I2C, ENABLE);
-
-    return 1;
+    return (I2c1_WriteReg(s_addr, reg, &value, 1u) == 0u) ? 1u : 0u;
 }
 
 /* 从寄存器开始连读 len 个字节 (自动递增地址) */
 static uint8_t Icm_ReadRegs(uint8_t reg, uint8_t *buffer, uint8_t len)
 {
-    uint8_t index;
-
-    if (Icm_WaitFlag(I2C_FLAG_BUSY, RESET) == 0)
-    {
-        return 0;
-    }
-
-    I2C_GenerateSTART(ICM_I2C, ENABLE);
-    if (Icm_WaitFlag(I2C_FLAG_SB, SET) == 0)
-    {
-        return 0;
-    }
-
-    I2C_Send7bitAddress(ICM_I2C, (uint8_t)(s_addr << 1), I2C_Direction_Transmitter);
-    if (Icm_WaitFlag(I2C_FLAG_ADDR, SET) == 0)
-    {
-        return 0;
-    }
-    (void)I2C_ReadRegister(ICM_I2C, I2C_Register_SR1);
-    (void)I2C_ReadRegister(ICM_I2C, I2C_Register_SR2);
-
-    if (Icm_WaitFlag(I2C_FLAG_TXE, SET) == 0)
-    {
-        return 0;
-    }
-    I2C_SendData(ICM_I2C, reg);
-
-    if (Icm_WaitFlag(I2C_FLAG_BTF, SET) == 0)
-    {
-        return 0;
-    }
-
-    /* 重复起始 + 读方向 */
-    I2C_GenerateSTART(ICM_I2C, ENABLE);
-    if (Icm_WaitFlag(I2C_FLAG_SB, SET) == 0)
-    {
-        return 0;
-    }
-    I2C_Send7bitAddress(ICM_I2C, (uint8_t)(s_addr << 1), I2C_Direction_Receiver);
-    if (Icm_WaitFlag(I2C_FLAG_ADDR, SET) == 0)
-    {
-        return 0;
-    }
-
-    for (index = 0; index < len; index++)
-    {
-        if ((uint8_t)(index + 1u) == len)
-        {
-            /* 最后一个字节: 先关 ACK 再清 ADDR, 读完发 STOP */
-            I2C_AcknowledgeConfig(ICM_I2C, DISABLE);
-        }
-        if (index == 0u)
-        {
-            (void)I2C_ReadRegister(ICM_I2C, I2C_Register_SR1);
-            (void)I2C_ReadRegister(ICM_I2C, I2C_Register_SR2);
-        }
-
-        if (Icm_WaitFlag(I2C_FLAG_RXNE, SET) == 0)
-        {
-            I2C_AcknowledgeConfig(ICM_I2C, ENABLE);
-            return 0;
-        }
-        buffer[index] = I2C_ReceiveData(ICM_I2C);
-
-        if ((uint8_t)(index + 1u) == len)
-        {
-            I2C_GenerateSTOP(ICM_I2C, ENABLE);
-        }
-    }
-
-    I2C_AcknowledgeConfig(ICM_I2C, ENABLE);
-    return 1;
+    return (I2c1_ReadRegs(s_addr, reg, buffer, len) == 0u) ? 1u : 0u;
 }
 
 /* ------------------------------ 对外接口 ------------------------------ */
@@ -232,7 +74,7 @@ uint8_t Icm42670_Init(void)
     s_addr = 0;
     s_who_am_i = 0;
 
-    Icm_I2cInit();
+    I2c1_Init();
 
     /* 先试 0x68, 不行再试 0x69 (AD0 接高就是 0x69) */
     s_addr = ICM_ADDR_PRIMARY;

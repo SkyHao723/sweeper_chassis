@@ -4,24 +4,26 @@
 /**
   ******************************************************************************
   * @file    board.h
-  * @brief   底盘主控 V2 板级定义 (STM32F103C8T6)
+  * @brief   底盘主控 V2 板级定义 (STM32F105RBT6 新板)
   *
-  * 新板引脚分配 (来自原理图, 2026-11-10 评审)
+  * 新板引脚分配 (2026-12-19)
   * ---------------------------------------------------------------------------
-  * 功能            引脚      说明
-  * 8MHz 晶振       PD0/PD1   X1 + 18pF, SystemInit() 自动 PLL 到 72MHz
-  * SWD 调试        PA13/PA14 SWDIO/SWCLK, 千万不能占用
-  * 调试串口        PA9/PA10  USART1_TX/RX -> CH343P -> USB
-  * CAN             PA11/PA12 CAN_RX/CAN_TX -> TJA1050 (注: TJA1050 需 5V)
-  * IMU (I2C1)      PB6/PB7   ICM-42670-P, SCL/SDA (硬件 I2C1)
-  * 显示 (软件I2C)  PB8/PB9   SSD1306 128x64 + AHT20, 软件模拟 I2C
-  * (已删除)        PB10/PB11 原 USART3 手柄输入, 现未用
-  * RGB 灯          PB5       XL-5050 (WS2812 单线协议)
-  * 按键 SW1        PA15      上拉输入, 按下为低 (复用 JTDI, 需关 JTAG)
+  * 功能            引脚        说明
+  * 晶振            PD0/PD1     假定 8MHz HSE，SystemInit() PLL 到 72MHz
+  * SWD 调试        PA13/PA14   SWDIO/SWCLK，不能占用
+  * 调试串口        PA9/PA10    USART1_TX/RX -> CH343P -> USB
+  * USB 主机        PA11/PA12   USB_DM/DP (OTG FS)，PA8=USB_EN 接手柄接收器
+  * CAN1            PB9/PB8     CAN1_TX/RX (需 AFIO CAN1 重映射)，控制轮子
+  * I2C1            PB6/PB7     SCL/SDA，ICM-42670-P + AHT20 (硬件 I2C1)
+  * 屏幕 (I2C2)     PB10/PB11   SCL/SDA，外接小屏 (软件 I2C)
+  * UART5/RS485     PC12/PD2    UART5_TX/RX，PB3=RS485_EN
+  * RGB 灯          PB5         XL-5050 (WS2812 单线协议)
+  * 按键            PA15        上拉输入，按下为低 (复用 JTDI，需关 JTAG)
   * ---------------------------------------------------------------------------
-  * 扩展排针 CN5: PA0(ADC/WKUP) PA1(原液位计 I2C) PA2/PA4(原 MOS 输入, 保持低)
-  * 扩展排针 CN6: PA7 PB0 PB1 PB2(注意: PB2=BOOT1, 复位时拉高会从 SRAM 启动)
-  * 未连接(打X): PC13/14/15 PA5 PA6 PA8 PB3 PB4 PB12~PB15
+  * 外接排针（本工程只配置板载必需引脚，外接功能按需再加）:
+  *   USART2 PA2/PA3 (现有库仑计只用 PA3 RX)
+  *   UART4 PC10/PC11, CAN2 PB12/PB13, SPI1 PA4~PA7
+  * 未用: PA0 PA1 PB0 PB1 PB2 PB4 PB14 PB15 PC13~PC15
   ******************************************************************************
   */
 
@@ -36,11 +38,40 @@
 #define BOARD_KEY_PIN GPIO_Pin_15
 #define BOARD_KEY_CLK RCC_APB2Periph_GPIOA
 
-/* 软件 I2C 显示屏/温湿度 */
-#define BOARD_I2C_PORT GPIOB
-#define BOARD_I2C_SCL_PIN GPIO_Pin_8
-#define BOARD_I2C_SDA_PIN GPIO_Pin_9
-#define BOARD_I2C_CLK RCC_APB2Periph_GPIOB
+/* 板载 USB 主机 (OTG FS + 电源使能) */
+#define BOARD_USB_PORT GPIOA
+#define BOARD_USB_CLK RCC_APB2Periph_GPIOA
+#define BOARD_USB_DM_PIN GPIO_Pin_11
+#define BOARD_USB_DP_PIN GPIO_Pin_12
+#define BOARD_USB_EN_PIN GPIO_Pin_8
+
+/* CAN1: PB9=TX, PB8=RX (GPIO_Remap1_CAN1) */
+#define BOARD_CAN1_PORT GPIOB
+#define BOARD_CAN1_CLK RCC_APB2Periph_GPIOB
+#define BOARD_CAN1_TX_PIN GPIO_Pin_9
+#define BOARD_CAN1_RX_PIN GPIO_Pin_8
+
+/* 硬件 I2C1: PB6=SCL, PB7=SDA (IMU + AHT20) */
+#define BOARD_I2C1_PORT GPIOB
+#define BOARD_I2C1_GPIO_CLK RCC_APB2Periph_GPIOB
+#define BOARD_I2C1_CLK RCC_APB1Periph_I2C1
+#define BOARD_I2C1_SCL_PIN GPIO_Pin_6
+#define BOARD_I2C1_SDA_PIN GPIO_Pin_7
+
+/* 软件 I2C 屏幕: PB10=SCL, PB11=SDA (外接 I2C2) */
+#define BOARD_SCREEN_I2C_PORT GPIOB
+#define BOARD_SCREEN_I2C_CLK RCC_APB2Periph_GPIOB
+#define BOARD_SCREEN_I2C_SCL_PIN GPIO_Pin_10
+#define BOARD_SCREEN_I2C_SDA_PIN GPIO_Pin_11
+
+/* RS485/UART5: PC12=TX, PD2=RX, PB3=EN */
+#define BOARD_RS485_EN_PORT GPIOB
+#define BOARD_RS485_EN_PIN GPIO_Pin_3
+#define BOARD_RS485_TX_PORT GPIOC
+#define BOARD_RS485_TX_PIN GPIO_Pin_12
+#define BOARD_RS485_RX_PORT GPIOD
+#define BOARD_RS485_RX_PIN GPIO_Pin_2
+#define BOARD_RS485_GPIO_CLK (RCC_APB2Periph_GPIOB | RCC_APB2Periph_GPIOC | RCC_APB2Periph_GPIOD)
 
 /* 调试串口 USART1 */
 #define BOARD_UART USART1
@@ -66,6 +97,12 @@ void Board_SwdOnly(void);
 
 /* 未使用的引脚统一配成模拟输入, 降低功耗与干扰 */
 void Board_ParkUnusedPins(void);
+
+/* 板载 USB 主机引脚初始化 (PA11/PA12 OTG FS + PA8 电源使能，默认关闭) */
+void Board_UsbHostPinsInit(void);
+
+/* 板载 RS485/UART5 引脚初始化 (PC12=TX, PD2=RX, PB3=EN 默认关闭) */
+void Board_Rs485PinsInit(void);
 
 /* 调试串口 USART1 115200 8N1 */
 void Board_UartInit(uint32_t baudrate);

@@ -1,12 +1,12 @@
 #include "stm32f10x.h"
 #include "board.h"
-#include "softi2c.h"
+#include "i2c1.h"
 #include "aht20.h"
 
 /**
   ******************************************************************************
   * @file    aht20.c
-  * @brief   AHT20 温湿度传感器驱动 (软件 I2C, 与 OLED 共用 PB8/PB9)
+  * @brief   AHT20 温湿度传感器驱动 (硬件 I2C1, PB6/PB7, 与 ICM-42670-P 共总线)
   *
   * 时序(手册):
   *   上电 -> 等 >=40ms -> 读状态字节: bit3 = CAL 校准位
@@ -43,9 +43,10 @@ uint8_t Aht20_Init(void)
 
     /* 上电稳定 */
     Board_DwtDelayCycles(AHT20_CYCLES_PER_MS * AHT20_POWERUP_MS);
+    I2c1_Init();
 
     /* 读状态字节 (单字节读: 不写寄存器地址, 直接读) */
-    if (SoftI2c_ReadBytes(AHT20_I2C_ADDRESS, &status, 1u) != 0u)
+    if (I2c1_Read(AHT20_I2C_ADDRESS, &status, 1u) != 0u)
     {
         return 0;
     }
@@ -53,7 +54,7 @@ uint8_t Aht20_Init(void)
     /* bit3 = CAL, 0 表示没校准过, 需要发一次初始化命令 */
     if ((status & 0x08u) == 0u)
     {
-        if (SoftI2c_WriteBytes(AHT20_I2C_ADDRESS, init_cmd, 3u) != 0u)
+        if (I2c1_Write(AHT20_I2C_ADDRESS, init_cmd, 3u) != 0u)
         {
             return 0;
         }
@@ -72,7 +73,7 @@ uint8_t Aht20_Trigger(void)
     {
         return 0;
     }
-    if (SoftI2c_WriteBytes(AHT20_I2C_ADDRESS, trigger_cmd, 3u) != 0u)
+    if (I2c1_Write(AHT20_I2C_ADDRESS, trigger_cmd, 3u) != 0u)
     {
         s_ok = 0; /* 掉线了, 上层下次会重新 Init */
         return 0;
@@ -103,7 +104,7 @@ uint8_t Aht20_Poll(int16_t *temp_c100, uint16_t *rh_100)
 
     s_busy = 0;
 
-    if (SoftI2c_ReadBytes(AHT20_I2C_ADDRESS, raw, 7u) != 0u)
+    if (I2c1_Read(AHT20_I2C_ADDRESS, raw, 7u) != 0u)
     {
         s_ok = 0;
         return 0;

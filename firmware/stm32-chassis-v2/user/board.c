@@ -6,8 +6,8 @@
   * @file    board.c
   * @brief   底盘主控 V2 板级初始化与工具函数
   *
-  * 时钟: 上电后 startup_stm32f10x_md.s -> SystemInit() (system_stm32f10x.c)
-  *       已经把 HSE 8MHz 经 PLL x9 配成 72MHz (SYSCLK_FREQ_72MHz)。
+  * 时钟: 上电后 startup_stm32f10x_cl.s -> SystemInit() (system_stm32f10x.c)
+  *       已经把 HSE 8MHz (STM32F105_CL) 经 PLL 配成 72MHz (SYSCLK_FREQ_72MHz)。
   *       这里不再重复配时钟, 只在屏幕上把 SystemCoreClock 显示出来自证。
   ******************************************************************************
   */
@@ -55,33 +55,67 @@ void Board_ParkUnusedPins(void)
     gpio.GPIO_Mode = GPIO_Mode_AIN;
     gpio.GPIO_Speed = GPIO_Speed_2MHz;
 
-    /* PA0/PA1(原 INA226 液位计软 I2C) 和 PA5/PA6/PA7/PA8 未用
-       注意: 不碰 PA2/PA4(原 MOS 输出, 下方保持低电平安全关断)
-             PA9/PA10(串口) PA11/PA12(CAN) PA13/PA14(SWD) PA15(按键) */
-    gpio.GPIO_Pin = GPIO_Pin_0 | GPIO_Pin_1 | GPIO_Pin_5 | GPIO_Pin_6 |
-                    GPIO_Pin_7 | GPIO_Pin_8;
+    /* PA0/PA1 未用；PA2/PA3 是 USART2 外接、PA4~PA7 是 SPI1 外接、
+       PA8 是 USB_EN、PA9/PA10 串口、PA11/PA12 USB、PA13/PA14 SWD、PA15 按键，
+       都不能在这里动。 */
+    gpio.GPIO_Pin = GPIO_Pin_0 | GPIO_Pin_1;
     GPIO_Init(GPIOA, &gpio);
 
-    /* PA2/PA4 原 MOS 驱动输入(TC4427A)。该功能已删除, 但上电仍主动输出低,
-       保证两路负载保持关闭(高=导通); PA2 同时是 USART2_TX, 库仑计只用 RX PA3。 */
-    GPIO_ResetBits(GPIOA, GPIO_Pin_2 | GPIO_Pin_4);
-    gpio.GPIO_Pin = GPIO_Pin_2 | GPIO_Pin_4;
-    gpio.GPIO_Mode = GPIO_Mode_Out_PP;
-    gpio.GPIO_Speed = GPIO_Speed_2MHz;
-    GPIO_Init(GPIOA, &gpio);
-
-    /* PB0/PB1/PB2 排针 CN6, PB3/PB4、PB10/PB11(原 USART3 手柄) 与 PB12~PB15 未用
-       注意: 不碰 PB5(RGB) PB6/PB7(IMU) PB8/PB9(显示) */
+    /* PB0/PB1/PB2/PB4/PB14/PB15 未用；PB3=RS485_EN、PB5=RGB、PB6/PB7=I2C1、
+       PB8/PB9=CAN1、PB10/PB11=屏幕外接、PB12/PB13=CAN2 外接，都不能在这里动。 */
     gpio.GPIO_Mode = GPIO_Mode_AIN;
     gpio.GPIO_Speed = GPIO_Speed_2MHz;
-    gpio.GPIO_Pin = GPIO_Pin_0 | GPIO_Pin_1 | GPIO_Pin_2 | GPIO_Pin_3 |
-                    GPIO_Pin_4 | GPIO_Pin_10 | GPIO_Pin_11 | GPIO_Pin_12 |
-                    GPIO_Pin_13 | GPIO_Pin_14 | GPIO_Pin_15;
+    gpio.GPIO_Pin = GPIO_Pin_0 | GPIO_Pin_1 | GPIO_Pin_2 | GPIO_Pin_4 |
+                    GPIO_Pin_14 | GPIO_Pin_15;
     GPIO_Init(GPIOB, &gpio);
 
     /* PC13/PC14/PC15 未用 (PC14/PC15 还接着 32k 晶振的脚) */
     gpio.GPIO_Pin = GPIO_Pin_13 | GPIO_Pin_14 | GPIO_Pin_15;
     GPIO_Init(GPIOC, &gpio);
+}
+
+void Board_UsbHostPinsInit(void)
+{
+    GPIO_InitTypeDef gpio;
+
+    RCC_APB2PeriphClockCmd(BOARD_USB_CLK, ENABLE);
+
+    /* PA8 = USB_EN: 先拉低关闭 USB 电源，等 USB 主机代码使能时再打开 */
+    GPIO_ResetBits(BOARD_USB_PORT, BOARD_USB_EN_PIN);
+    gpio.GPIO_Pin = BOARD_USB_EN_PIN;
+    gpio.GPIO_Mode = GPIO_Mode_Out_PP;
+    gpio.GPIO_Speed = GPIO_Speed_2MHz;
+    GPIO_Init(BOARD_USB_PORT, &gpio);
+
+    /* PA11/PA12 = USB_OTG_FS DM/DP，复用推挽；OTG 外设本身由后续 USB 代码初始化 */
+    gpio.GPIO_Pin = BOARD_USB_DM_PIN | BOARD_USB_DP_PIN;
+    gpio.GPIO_Mode = GPIO_Mode_AF_PP;
+    gpio.GPIO_Speed = GPIO_Speed_50MHz;
+    GPIO_Init(BOARD_USB_PORT, &gpio);
+}
+
+void Board_Rs485PinsInit(void)
+{
+    GPIO_InitTypeDef gpio;
+
+    RCC_APB2PeriphClockCmd(BOARD_RS485_GPIO_CLK, ENABLE);
+
+    /* PB3 = RS485_EN: 上电默认关闭收发器 */
+    GPIO_ResetBits(BOARD_RS485_EN_PORT, BOARD_RS485_EN_PIN);
+    gpio.GPIO_Pin = BOARD_RS485_EN_PIN;
+    gpio.GPIO_Mode = GPIO_Mode_Out_PP;
+    gpio.GPIO_Speed = GPIO_Speed_2MHz;
+    GPIO_Init(BOARD_RS485_EN_PORT, &gpio);
+
+    /* PC12 = UART5_TX (AF_PP), PD2 = UART5_RX (上拉输入) */
+    gpio.GPIO_Pin = BOARD_RS485_TX_PIN;
+    gpio.GPIO_Mode = GPIO_Mode_AF_PP;
+    gpio.GPIO_Speed = GPIO_Speed_50MHz;
+    GPIO_Init(BOARD_RS485_TX_PORT, &gpio);
+
+    gpio.GPIO_Pin = BOARD_RS485_RX_PIN;
+    gpio.GPIO_Mode = GPIO_Mode_IPU;
+    GPIO_Init(BOARD_RS485_RX_PORT, &gpio);
 }
 
 /* ------------------------------ 串口 ------------------------------ */

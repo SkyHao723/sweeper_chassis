@@ -15,7 +15,7 @@
 /**
   ******************************************************************************
   * @file    main.c
-  * @brief   底盘主控 V2 (STM32F103C8T6) —— 电机 CAN 控制 + 点灯 + 模式 + IMU + 温湿度 + 库仑计 + 上行遥测
+  * @brief   底盘主控 V2 (STM32F105RBT6 新板) —— 电机 CAN 控制 + 点灯 + 模式 + IMU + 温湿度 + 库仑计 + 上行遥测
   *
   * 屏幕 8 行:
   *   0  TB01 CHASSIS V2
@@ -32,7 +32,7 @@
   *   PUSH 推行        灯=橙   减速到 0 后切 MIT 0 扭矩, 人工推车
   *
   * 电机链路 (见 can_dm.h / motion.h):
-  *   达妙 DM 轮毂电机 x2, CAN1 1 Mbps (PA12=TX, PA11=RX), 速度模式
+  *   达妙 DM 轮毂电机 x2, CAN1 1 Mbps (PB9=TX, PB8=RX, CAN1 重映射), 速度模式
   *   左轮 CAN_ID 2 / MST 0x12, 右轮 CAN_ID 1 / MST 0x11
   *   指令源 -> 缓起缓停 -> 差速逆解 -> 0x200+ID 速度帧, 20 ms 一拍
   *
@@ -50,11 +50,12 @@
   *
   * 传感器:
   *   ICM-42670-P  硬件 I2C1 (PB6=SCL, PB7=SDA)  加速度 ±4g / 陀螺 ±1000dps @200Hz
-  *   AHT20        软件 I2C  (PB8=SCL, PB9=SDA)  与 OLED 共总线, 500ms 采一次
+  *   AHT20        硬件 I2C1 (PB6=SCL, PB7=SDA)  与 IMU 共总线, 500ms 采一次
+  *   SSD1306      软件 I2C  (PB10=SCL, PB11=SDA) 外接小屏
  *
   * 库仑计:
   *   USART2 PA3 RX, 125000 8N1, 10 字节原始帧 (coulomb.h)
-  *   PA2/PA4 原 MOS 驱动输入在 Board_ParkUnusedPins() 中保持低电平(负载关闭)
+  *   新板 PA2 是 USART2_TX 外接排针, 本工程不使用发送
   ******************************************************************************
   */
 
@@ -331,7 +332,7 @@ static void Show_BoardInfo(uint8_t oled_ok)
     Board_UartSend("OLED   = ");
     if (oled_ok != 0u)
     {
-        Board_UartSend("OK (SSD1306 @0x3C, soft I2C PB8/PB9)\r\n");
+        Board_UartSend("OK (SSD1306 @0x3C, soft I2C PB10/PB11)\r\n");
     }
     else
     {
@@ -344,10 +345,11 @@ static void Show_BoardInfo(uint8_t oled_ok)
     Board_UartSend("UART   = speed 7B 11B / mode 7A 02 <mode> / hb 7F 4B\r\n");
     Board_UartSend("WATCHDOG = no heartbeat > 500 ms -> immediate stop\r\n");
     Board_UartSend("UPLINK = tel 32B + motor 24B @20Hz + batt 16B @4Hz\r\n");
-    Board_UartSend("CAN    = 1Mbps PA12=TX PA11=RX, DM speed mode\r\n");
+    Board_UartSend("CAN    = 1Mbps PB9=TX PB8=RX (remap), DM speed mode\r\n");
     Board_UartSend("MOTOR  = left ID2/MST0x12, right ID1/MST0x11\r\n");
     Board_UartSend("IMU    = ICM-42670-P on hardware I2C1 (PB6/PB7)\r\n");
-    Board_UartSend("AHT20  = on soft I2C (PB8/PB9), 500ms sample\r\n");
+    Board_UartSend("AHT20  = on hardware I2C1 (PB6/PB7), 500ms sample\r\n");
+    Board_UartSend("USB    = host PA11/PA12, EN PA8; RS485 UART5 PC12/PD2 PB3 EN\r\n");
     Board_UartSend("BATT   = coulomb meter on USART2 PA3 RX, 125000 8N1, 10B frame\r\n");
     Board_UartSend("\r\n");
 
@@ -434,12 +436,14 @@ int main(void)
     Board_DwtInit();
     Board_SwdOnly();       /* 先关 JTAG, PA15 才能当普通 IO */
     Board_KeyInit();
-    Board_ParkUnusedPins();/* 含 PA2/PA4 输出低: 原 MOS 负载保持关闭 */
+    Board_ParkUnusedPins();/* 未用脚设为模拟输入 */
+    Board_UsbHostPinsInit();/* PA11/PA12 USB + PA8 USB_EN */
+    Board_Rs485PinsInit(); /* UART5 PC12/PD2 + PB3 RS485_EN */
     Board_UartInit(115200);
     Coulomb_Init();        /* USART2 PA3: 库仑计 125000 8N1 */
 
     Ws2812_Init();
-    /* 屏幕初始化内部会做 SoftI2c_Init + BusReset, AHT20 与它共总线, 必须之后初始化 */
+    /* OLED 走 PB10/PB11 软件 I2C; AHT20 与 IMU 走 PB6/PB7 硬件 I2C1 */
     oled_ok = Ssd1306_Init();
     aht_ok = Aht20_Init();
     imu_ok = Icm42670_Init();

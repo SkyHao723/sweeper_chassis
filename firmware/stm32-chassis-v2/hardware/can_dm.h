@@ -8,7 +8,7 @@
   * @file    can_dm.h
   * @brief   达妙 DM 轮毂电机 CAN 驱动 (从旧底盘固件 firmware/stm32-chassis 移植)
   *
-  * 硬件: CAN1 @ 1 Mbps, PA12 = CAN_TX, PA11 = CAN_RX, TJA1050 收发器。
+  * 硬件: CAN1 @ 1 Mbps, PB9 = CAN_TX, PB8 = CAN_RX (CAN1 重映射), TJA1050 收发器。
   *       达妙 DM 的控制帧/反馈帧都是 11 位标准帧。
   *
   * 协议要点 (见 DM-H65 说明书):
