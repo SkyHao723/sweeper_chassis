@@ -9,7 +9,7 @@
   * 帧格式 (32 字节, 大端 int16 与底盘速度帧一致, 方便上位机复用解析代码):
   *   [0]     0x7E  帧头
   *   [1]     flags bit0=IMU 正常, bit1=AHT20 正常, bit2..3=当前模式
-  *   [2]     mode  0=HOST 1=RC 2=PUSH
+ *   [2]     mode  0=HOST 1=REMOTE 2=PUSH
   *   [3..4]  vx 指令 mm/s      (int16 BE)
   *   [5..6]  wz 指令 mrad/s    (int16 BE)
   *   [7..8]  acc X mg          (int16 BE)

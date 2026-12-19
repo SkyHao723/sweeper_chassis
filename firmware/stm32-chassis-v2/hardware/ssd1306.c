@@ -111,6 +111,101 @@ static const uint8_t *Ssd_Glyph(char character)
     return question;
 }
 
+/* --------------------------- 16x16 汉字字模 --------------------------- */
+
+/* 每个汉字 16x16, 按 SSD1306 的 2 页 x 16 列存放:
+   data[0..15] 对应上半页(行 0~7), data[16..31] 对应下半页(行 8~15).
+   只收录屏幕界面用到的字, 节省 Flash. */
+typedef struct
+{
+    uint32_t code;
+    uint8_t data[32];
+} Ssd_CnGlyph;
+
+static const Ssd_CnGlyph s_cn_glyphs[] = {
+    {0x6A21u, {0x00, 0x30, 0xB0, 0xFE, 0xB0, 0x30, 0x04, 0xE4,
+               0xAE, 0xAE, 0xA4, 0xBE, 0xBE, 0xE4, 0x04, 0x00,
+               0x00, 0x06, 0x03, 0xFF, 0x01, 0x03, 0xC8, 0x4B,
+               0x2A, 0x3A, 0x0E, 0x1A, 0x2A, 0x6B, 0xC8, 0x00}}, /* 模 */
+    {0x5F0Fu, {0x00, 0x30, 0xB0, 0xB0, 0xB0, 0xB0, 0xB0, 0xB0,
+               0x7E, 0xFE, 0x30, 0x36, 0x3C, 0x30, 0x10, 0x00,
+               0x00, 0x60, 0x61, 0x21, 0x3F, 0x3F, 0x11, 0x11,
+               0x10, 0x07, 0x1E, 0x30, 0x60, 0x60, 0x70, 0x00}}, /* 式 */
+    {0xFF1Au, {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+               0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+               0x00, 0x00, 0x00, 0x33, 0x33, 0x00, 0x00, 0x00,
+               0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}}, /* ： */
+    {0x4E3Bu, {0x00, 0x00, 0x30, 0x30, 0x30, 0x30, 0x36, 0xFE,
+               0xF8, 0x30, 0x30, 0x30, 0x30, 0x30, 0x00, 0x00,
+               0x00, 0x60, 0x62, 0x63, 0x63, 0x63, 0x63, 0x7F,
+               0x7F, 0x63, 0x63, 0x63, 0x63, 0x60, 0x60, 0x00}}, /* 主 */
+    {0x673Au, {0x00, 0x30, 0xB0, 0xFE, 0xFE, 0xB0, 0x10, 0x00,
+               0xFC, 0x04, 0x04, 0xFC, 0xFC, 0x00, 0x00, 0x00,
+               0x00, 0x0E, 0x07, 0x7F, 0x7F, 0x03, 0x62, 0x3C,
+               0x0F, 0x00, 0x00, 0x3F, 0x7F, 0x40, 0x60, 0x00}}, /* 机 */
+    {0x63A8u, {0x00, 0x30, 0x30, 0xFE, 0x30, 0x70, 0x60, 0xFC,
+               0xDE, 0x90, 0xD0, 0xF6, 0x90, 0x90, 0x90, 0x00,
+               0x00, 0x46, 0x42, 0x7F, 0x01, 0x01, 0x00, 0xFF,
+               0x64, 0x24, 0x24, 0x3F, 0x24, 0x24, 0x24, 0x20}}, /* 推 */
+    {0x884Cu, {0x00, 0x30, 0x98, 0xCE, 0x62, 0x00, 0x40, 0xC4,
+               0xC4, 0xC4, 0xC4, 0xC4, 0xC4, 0xC4, 0xC4, 0x00,
+               0x00, 0x06, 0x03, 0xFF, 0x00, 0x00, 0x00, 0x00,
+               0x00, 0x40, 0xC0, 0xFF, 0x7F, 0x00, 0x00, 0x00}}, /* 行 */
+    {0x9065u, {0x00, 0x84, 0x8C, 0x98, 0x00, 0x04, 0xFC, 0xC4,
+               0x84, 0x94, 0x84, 0x84, 0xB6, 0xDA, 0x00, 0x00,
+               0x00, 0x40, 0x7F, 0x3F, 0x60, 0x42, 0x5A, 0x5A,
+               0x52, 0x5F, 0xDF, 0xD2, 0xD2, 0xFA, 0xC2, 0x00}}, /* 遥 */
+    {0x63A7u, {0x00, 0x30, 0x30, 0xFE, 0x30, 0x00, 0xB8, 0xC8,
+               0x68, 0x2E, 0x0E, 0x28, 0x68, 0xC8, 0xB8, 0x00,
+               0x00, 0x46, 0xC3, 0x7F, 0x01, 0x00, 0x42, 0x43,
+               0x42, 0x42, 0x7E, 0x42, 0x42, 0x42, 0x40, 0x00}} /* 控 */
+};
+
+static const uint8_t *Ssd_CnGlyphData(uint32_t code)
+{
+    uint8_t index;
+    uint8_t count = (uint8_t)(sizeof(s_cn_glyphs) / sizeof(s_cn_glyphs[0]));
+
+    for (index = 0u; index < count; index++)
+    {
+        if (s_cn_glyphs[index].code == code)
+        {
+            return s_cn_glyphs[index].data;
+        }
+    }
+    return 0;
+}
+
+static uint32_t Ssd_Utf8Next(const char **text)
+{
+    const uint8_t *s = (const uint8_t *)(*text);
+    uint32_t code;
+
+    if (s[0] < 0x80u)
+    {
+        *text += 1;
+        return (uint32_t)s[0];
+    }
+    if ((s[1] != 0u) && ((s[0] & 0xE0u) == 0xC0u) &&
+        ((s[1] & 0xC0u) == 0x80u))
+    {
+        code = ((uint32_t)(s[0] & 0x1Fu) << 6) | (uint32_t)(s[1] & 0x3Fu);
+        *text += 2;
+        return code;
+    }
+    if ((s[1] != 0u) && (s[2] != 0u) && ((s[0] & 0xF0u) == 0xE0u) &&
+        ((s[1] & 0xC0u) == 0x80u) && ((s[2] & 0xC0u) == 0x80u))
+    {
+        code = ((uint32_t)(s[0] & 0x0Fu) << 12) |
+               ((uint32_t)(s[1] & 0x3Fu) << 6) |
+               (uint32_t)(s[2] & 0x3Fu);
+        *text += 3;
+        return code;
+    }
+    *text += 1;
+    return (uint32_t)'?';
+}
+
 /* ------------------------------ 对外接口 ------------------------------ */
 
 uint8_t Ssd1306_Probe(void)
@@ -214,6 +309,79 @@ void Ssd1306_ShowLine(uint8_t page, const char *text)
         frame[column + 1u] = value;
     }
     (void)I2c2_Write(SSD_I2C_ADDRESS, frame, (uint8_t)sizeof(frame));
+}
+
+void Ssd1306_ShowLine16(uint8_t page, const char *text)
+{
+    uint8_t frame[SSD_COLUMN_COUNT + 1u];
+    uint8_t sub_page;
+    uint8_t column;
+    uint16_t x;
+    const char *cursor;
+    const uint8_t *glyph;
+    uint32_t code;
+
+    if (page > (SSD_PAGE_COUNT - 2u))
+    {
+        return;
+    }
+
+    for (sub_page = 0u; sub_page < 2u; sub_page++)
+    {
+        frame[0] = 0x40;
+        for (column = 0u; column < SSD_COLUMN_COUNT; column++)
+        {
+            frame[column + 1u] = 0x00;
+        }
+
+        cursor = text;
+        x = 0u;
+        while ((*cursor != '\0') && (x < SSD_COLUMN_COUNT))
+        {
+            code = Ssd_Utf8Next(&cursor);
+
+            if (code >= 0x80u)
+            {
+                glyph = Ssd_CnGlyphData(code);
+                if (glyph != 0)
+                {
+                    for (column = 0u;
+                         (column < 16u) && (x < SSD_COLUMN_COUNT);
+                         column++, x++)
+                    {
+                        frame[(uint8_t)x + 1u] =
+                            glyph[(sub_page * 16u) + column];
+                    }
+                    continue;
+                }
+                code = (uint32_t)'?';
+            }
+
+            glyph = Ssd_Glyph((char)code);
+            for (column = 0u;
+                 (column < 5u) && (x < SSD_COLUMN_COUNT);
+                 column++, x++)
+            {
+                if (sub_page == 0u)
+                {
+                    frame[(uint8_t)x + 1u] =
+                        (uint8_t)((glyph[column] & 0x07u) << 5);
+                }
+                else
+                {
+                    frame[(uint8_t)x + 1u] =
+                        (uint8_t)((glyph[column] >> 3) & 0x0Fu);
+                }
+            }
+            if (x < SSD_COLUMN_COUNT)
+            {
+                x++;
+            }
+        }
+
+        Ssd_SetPage((uint8_t)(page + sub_page));
+        (void)I2c2_Write(SSD_I2C_ADDRESS, frame, (uint8_t)sizeof(frame));
+    }
 }
 
 void Ssd1306_ShowLineU32(uint8_t page, const char *prefix, uint32_t value)

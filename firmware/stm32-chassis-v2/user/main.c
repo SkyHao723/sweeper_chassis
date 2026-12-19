@@ -19,8 +19,7 @@
   * @brief   底盘主控 V2 (STM32F105RBT6 新板) —— 电机 CAN 控制 + 点灯 + 模式 + IMU + 温湿度 + 库仑计 + 上行遥测
   *
   * 屏幕 8 行:
-  *   0  TB01 CHASSIS V2
-  *   1  CLK 72 MODE HOST    ← CLK 不是 72 说明 8MHz 晶振没起振
+  *   0~1 模式：主机 HOST    ← 16px 中英混排(汉字字模见 ssd1306.c)
   *   2  MOT LOK E1 RLOK E1  ← 左/右电机: 在线? 已使能?
   *   3  TGT L12.3 R-11.9    ← 目标角速度 rad/s (斜坡后, 含安装方向)
   *   4  ACT L12.1 R-11.8    ← 实际角速度 rad/s
@@ -28,8 +27,9 @@
   *   6  IMU 0x67 AHT OK     ← IMU 探测到的地址(0=没找到) / AHT20 状态
   *   7  RX 12 RJ 0 RUN 5    ← 上位机速度帧数 / 被丢帧数 / 运行秒数
   *
-  * 两种模式 (见 mode.h):
+  * 三种模式 (见 mode.h):
   *   HOST 上位机控制  灯=蓝   接受上位机速度命令
+  *   REMOTE 遥控      灯=绿   具体操控方式待实现
   *   PUSH 推行        灯=橙   减速到 0 后切 MIT 0 扭矩, 人工推车
   *
   * 电机链路 (见 can_dm.h / motion.h):
@@ -38,10 +38,11 @@
   *   指令源 -> 缓起缓停 -> 差速逆解 -> 0x200+ID 速度帧, 20 ms 一拍
   *
   * 切换方式:
-  *   1) 按板载按键 PA15: 在 HOST <-> PUSH 之间切换
- *   2) 上位机发功能帧: 7A 02 <mode> 00 00 00 <bcc> 7D
- *      上位机控制 7A 02 00 00 00 00 78 7D
- *      推行       7A 02 02 00 00 00 7A 7D
+  *   1) 按板载按键 PA15: 按 HOST -> PUSH -> REMOTE -> HOST 循环切换
+  *   2) 上位机发功能帧: 7A 02 <mode> 00 00 00 <bcc> 7D
+  *      上位机控制 7A 02 00 00 00 00 78 7D
+  *      遥控       7A 02 01 00 00 00 79 7D
+  *      推行       7A 02 02 00 00 00 7A 7D
  *   3) 上位机心跳: 7F <seq> <bcc> 7D, 500ms 收不到心跳直接停车
   *
   * 上行 (都走 USART1):
@@ -63,7 +64,7 @@
 /* 每种模式的灯色 (R,G,B)。0~255 会再按 WS2812_BRIGHTNESS_PERCENT 缩放 */
 static const uint8_t mode_led_color[MODE_COUNT][3] = {
     {0, 0, 255},   /* HOST 蓝 */
-    {0, 0, 0},     /* 1 已删除 (保留编号占位) */
+    {0, 255, 0},   /* REMOTE 绿 */
     {255, 120, 0}, /* PUSH 橙 */
 };
 
@@ -195,11 +196,19 @@ static void Line_Reset(char *line, uint8_t *pos)
 /* ---------------------------- 显示 / 灯 ---------------------------- */
 
 /* 把当前模式刷到灯和屏幕上 (模式或统计变化时调用) */
+static const char *Mode_ScreenText(uint8_t mode)
+{
+    switch (mode)
+    {
+        case MODE_HOST: return "模式：主机 HOST";
+        case MODE_REMOTE: return "模式：遥控 REMOTE";
+        case MODE_PUSH: return "模式：推行 PUSH";
+        default: return "模式：?";
+    }
+}
+
 static void Show_Mode(uint8_t oled_ok, uint8_t mode)
 {
-    char line[22];
-    uint8_t pos;
-
     /* 灯 */
     Ws2812_SetAll(mode_led_color[mode][0], mode_led_color[mode][1],
                   mode_led_color[mode][2]);
@@ -210,13 +219,8 @@ static void Show_Mode(uint8_t oled_ok, uint8_t mode)
         return;
     }
 
-    /* 第 1 行: CLK 72 MODE HOST */
-    Line_Reset(line, &pos);
-    Line_AppendText(line, &pos, "CLK ");
-    Line_AppendU32(line, &pos, (uint32_t)(SystemCoreClock / 1000000));
-    Line_AppendText(line, &pos, " MODE ");
-    Line_AppendText(line, &pos, Mode_Name(mode));
-    Ssd1306_ShowLine(1, line);
+    /* 第 1 行(第 0~1 页): 模式：主机 HOST */
+    Ssd1306_ShowLine16(0u, Mode_ScreenText(mode));
 }
 
 /* 第 7 行: 命令统计 + 运行秒数 */
@@ -325,7 +329,7 @@ static void Show_BoardInfo(uint8_t oled_ok)
     Board_UartSend("\r\n\r\n");
     Board_UartSend("======================================\r\n");
     Board_UartSend(" TB01 chassis controller V2\r\n");
-    Board_UartSend(" modes: HOST / PUSH\r\n");
+    Board_UartSend(" modes: HOST / PUSH / REMOTE\r\n");
     Board_UartSend("======================================\r\n");
     Board_UartSend("SYSCLK = ");
     Board_UartSendU32((uint32_t)(SystemCoreClock / 1000000));
@@ -342,7 +346,7 @@ static void Show_BoardInfo(uint8_t oled_ok)
     Board_UartSend("LED    = WS2812 on PB5, brightness ");
     Board_UartSendU32(WS2812_BRIGHTNESS_PERCENT);
     Board_UartSend(" %\r\n");
-    Board_UartSend("KEY    = PA15: press to switch mode\r\n");
+    Board_UartSend("KEY    = PA15: HOST -> PUSH -> REMOTE -> HOST\r\n");
     Board_UartSend("UART   = speed 7B 11B / mode 7A 02 <mode> / hb 7F 4B\r\n");
     Board_UartSend("WATCHDOG = no heartbeat > 500 ms -> immediate stop\r\n");
     Board_UartSend("UPLINK = tel 32B + motor 24B @20Hz + batt 16B @4Hz\r\n");
@@ -354,12 +358,6 @@ static void Show_BoardInfo(uint8_t oled_ok)
     Board_UartSend("BATT   = coulomb meter on USART2 PA3 RX, 125000 8N1, 10B frame\r\n");
     Board_UartSend("\r\n");
 
-    if (oled_ok == 0u)
-    {
-        return;
-    }
-
-    Ssd1306_ShowLine(0, MOTION_VEHICLE_NAME);
 }
 
 /* 模式切换时打一行日志 */
@@ -557,7 +555,7 @@ int main(void)
                                    (CanDm_GetState(1u)->err == CAN_DM_ERR_DISABLED));
         motor_comm_loss = (uint8_t)((CanDm_GetState(0u)->err == CAN_DM_ERR_COMM_LOSS) ||
                                     (CanDm_GetState(1u)->err == CAN_DM_ERR_COMM_LOSS));
-        if ((Mode_Get() == MODE_HOST) &&
+        if ((Mode_Get() != MODE_PUSH) &&
             (Motion_PushMode() == 0u) &&
             ((CanDm_Online(0u) != 0u) || (CanDm_Online(1u) != 0u)) &&
             (((now_ms < 10000u) && (motor_disabled != 0u)) || (motor_comm_loss != 0u)) &&
@@ -673,7 +671,7 @@ int main(void)
             telemetry.imu_ok = imu_last_ok;
             telemetry.aht_ok = Aht20_HasSample();
 
-            /* 速度指令: 上报"斜坡之后、真正下发"的指令 (HOST/PUSH 由 motion 统一处理) */
+            /* 速度指令: 上报"斜坡之后、真正下发"的指令 (HOST/PUSH/REMOTE 由 motion 统一处理) */
             Motion_GetCmd(&telemetry.vx_mm_s, &telemetry.wz_mrad_s);
 
             for (byte = 0; byte < 3u; byte++)

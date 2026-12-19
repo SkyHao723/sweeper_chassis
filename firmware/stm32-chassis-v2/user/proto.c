@@ -81,7 +81,7 @@ static void Proto_Dispatch(const uint8_t *frame)
     {
         if (Mode_Get() != MODE_HOST)
         {
-            /* 推行模式下不接受上位机速度命令 */
+            /* 非 HOST 模式(遥控/推行)下不接受上位机速度命令 */
             s_host_rejected++;
             if (s_reject_warned == 0)
             {
