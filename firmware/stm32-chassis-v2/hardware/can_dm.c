@@ -157,6 +157,8 @@ uint8_t CanDm_Init(void)
 
     /* 新板 CAN1 重映射到 PB9=TX / PB8=RX (旧板是 PA12/PA11) */
     GPIO_PinRemapConfig(GPIO_Remap1_CAN1, ENABLE);
+    /* 重映射只允许关 JTAG、保留 SWD；同时确保 PA15 仍可作为按键输入 */
+    Board_SwdOnly();
 
     gpio.GPIO_Pin = BOARD_CAN1_TX_PIN;          /* PB9 = CAN1_TX */
     gpio.GPIO_Mode = GPIO_Mode_AF_PP;
