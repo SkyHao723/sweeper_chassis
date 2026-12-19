@@ -1,47 +1,38 @@
 #include "stm32f10x.h"
 #include "board.h"
 #include "Delay.h"
-#include "softi2c.h"
+#include "i2c2.h"
 #include "ssd1306.h"
 
 /**
   ******************************************************************************
   * @file    ssd1306.c
-  * @brief   SSD1306 128x64 OLED 驱动, 走 PB10/PB11 的软件 I2C (见 softi2c.c)
+  * @brief   SSD1306 128x64 OLED 驱动, 走 PB10/PB11 的硬件 I2C2 (见 i2c2.c)
   *
-  * 这条总线上还挂着 AHT20 温湿度 (见 aht20.c), 两边共用 softi2c 的底层。
+  * I2C2 是预留的选配屏幕总线: 上电探测不到屏幕时 Ssd1306_Init() 返回 0，
+  * 主循环不再调用任何显示接口。
   ******************************************************************************
   */
 
-#define SSD_I2C_ADDRESS 0x78 /* 0x3C << 1 */
+#define SSD_I2C_ADDRESS 0x3C /* 7 位地址 */
 #define SSD_PAGE_COUNT 8
 #define SSD_COLUMN_COUNT 128
 
 /* OLED 模块上电后需要等内部复位和电荷泵稳定, 且第一次 I2C 探测可能不应答;
    这里统一做上电延时 + 多次探测重试, 避免没插屏/上电慢时一次失败就永久黑屏。 */
 #define SSD_POWER_ON_DELAY_MS 150u
-#define SSD_INIT_RETRY_COUNT 10u
+#define SSD_INIT_RETRY_COUNT 5u
 #define SSD_INIT_RETRY_DELAY_MS 20u
 
 /* --------------------------- SSD1306 命令/数据 --------------------------- */
 
 static uint8_t Ssd_WriteCommand(uint8_t command)
 {
-    uint8_t result;
+    uint8_t frame[2];
 
-    SoftI2c_Start();
-    result = SoftI2c_WriteByte(SSD_I2C_ADDRESS);
-    if (result == 0)
-    {
-        result = SoftI2c_WriteByte(0x00); /* 0x00 = 后面是命令 */
-    }
-    if (result == 0)
-    {
-        result = SoftI2c_WriteByte(command);
-    }
-    SoftI2c_Stop();
-
-    return result;
+    frame[0] = 0x00; /* 0x00 = 后面是命令 */
+    frame[1] = command;
+    return I2c2_Write(SSD_I2C_ADDRESS, frame, 2u);
 }
 
 static void Ssd_SetPage(uint8_t page)
@@ -124,17 +115,7 @@ static const uint8_t *Ssd_Glyph(char character)
 
 uint8_t Ssd1306_Probe(void)
 {
-    uint8_t result;
-
-    SoftI2c_Start();
-    result = SoftI2c_WriteByte(SSD_I2C_ADDRESS);
-    SoftI2c_Stop();
-
-    if (result == 0)
-    {
-        return 1;
-    }
-    return 0;
+    return (I2c2_Probe(SSD_I2C_ADDRESS) == 0u) ? 1u : 0u;
 }
 
 uint8_t Ssd1306_Init(void)
@@ -150,12 +131,12 @@ uint8_t Ssd1306_Init(void)
 
     /* 等 OLED 上电稳定后再初始化总线 */
     Delay_ms(SSD_POWER_ON_DELAY_MS);
-    SoftI2c_Init();
+    I2c2_Init();
 
     for (attempt = 0u; attempt < SSD_INIT_RETRY_COUNT; attempt++)
     {
         /* 总线可能被从机卡住, 每次探测前先复位一下 */
-        SoftI2c_BusReset();
+        I2c2_Init();
 
         if (Ssd1306_Probe() != 0)
         {
@@ -187,25 +168,26 @@ uint8_t Ssd1306_Init(void)
 
 void Ssd1306_Clear(void)
 {
+    uint8_t frame[SSD_COLUMN_COUNT + 1u];
     uint8_t page;
     uint8_t column;
+
+    frame[0] = 0x40; /* 0x40 = 后面是显存数据 */
+    for (column = 0u; column < SSD_COLUMN_COUNT; column++)
+    {
+        frame[column + 1u] = 0x00;
+    }
 
     for (page = 0; page < SSD_PAGE_COUNT; page++)
     {
         Ssd_SetPage(page);
-        SoftI2c_Start();
-        (void)SoftI2c_WriteByte(SSD_I2C_ADDRESS);
-        (void)SoftI2c_WriteByte(0x40); /* 0x40 = 后面是显存数据 */
-        for (column = 0; column < SSD_COLUMN_COUNT; column++)
-        {
-            (void)SoftI2c_WriteByte(0x00);
-        }
-        SoftI2c_Stop();
+        (void)I2c2_Write(SSD_I2C_ADDRESS, frame, (uint8_t)sizeof(frame));
     }
 }
 
 void Ssd1306_ShowLine(uint8_t page, const char *text)
 {
+    uint8_t frame[SSD_COLUMN_COUNT + 1u];
     uint8_t column;
     uint8_t glyph_column;
     uint8_t character_index;
@@ -217,9 +199,7 @@ void Ssd1306_ShowLine(uint8_t page, const char *text)
     }
 
     Ssd_SetPage(page);
-    SoftI2c_Start();
-    (void)SoftI2c_WriteByte(SSD_I2C_ADDRESS);
-    (void)SoftI2c_WriteByte(0x40);
+    frame[0] = 0x40;
 
     for (column = 0; column < SSD_COLUMN_COUNT; column++)
     {
@@ -231,9 +211,9 @@ void Ssd1306_ShowLine(uint8_t page, const char *text)
         {
             value = Ssd_Glyph(text[character_index])[glyph_column];
         }
-        (void)SoftI2c_WriteByte(value);
+        frame[column + 1u] = value;
     }
-    SoftI2c_Stop();
+    (void)I2c2_Write(SSD_I2C_ADDRESS, frame, (uint8_t)sizeof(frame));
 }
 
 void Ssd1306_ShowLineU32(uint8_t page, const char *prefix, uint32_t value)

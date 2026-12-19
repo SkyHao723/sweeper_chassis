@@ -15,7 +15,7 @@
   * USB 主机        PA11/PA12   USB_DM/DP (OTG FS)，PA8=USB_EN 接手柄接收器
   * CAN1            PB9/PB8     CAN1_TX/RX (需 AFIO CAN1 重映射)，控制轮子
  * I2C1            PB6/PB7     SCL/SDA，ICM-42670-P + AHT20 (硬件 I2C1)
-  * 屏幕 (I2C2)     PB10/PB11   SCL/SDA，外接小屏 (软件 I2C)
+ * 屏幕 (I2C2)     PB10/PB11   SCL/SDA，外接可选 0.96 寸 OLED (硬件 I2C2，上电检测)
   * UART5/RS485     PC12/PD2    UART5_TX/RX，PB3=RS485_EN
   * RGB 灯          PB5         XL-5050 (WS2812 单线协议)
   * 按键            PA15        上拉输入，按下为低 (复用 JTDI，需关 JTAG)
@@ -58,11 +58,18 @@
 #define BOARD_I2C1_SCL_PIN GPIO_Pin_6
 #define BOARD_I2C1_SDA_PIN GPIO_Pin_7
 
-/* 软件 I2C 屏幕: PB10=SCL, PB11=SDA (外接 I2C2) */
-#define BOARD_SCREEN_I2C_PORT GPIOB
-#define BOARD_SCREEN_I2C_CLK RCC_APB2Periph_GPIOB
-#define BOARD_SCREEN_I2C_SCL_PIN GPIO_Pin_10
-#define BOARD_SCREEN_I2C_SDA_PIN GPIO_Pin_11
+/* 硬件 I2C2 屏幕: PB10=SCL, PB11=SDA (外接可选小屏) */
+#define BOARD_I2C2_PORT GPIOB
+#define BOARD_I2C2_GPIO_CLK RCC_APB2Periph_GPIOB
+#define BOARD_I2C2_CLK RCC_APB1Periph_I2C2
+#define BOARD_I2C2_SCL_PIN GPIO_Pin_10
+#define BOARD_I2C2_SDA_PIN GPIO_Pin_11
+
+/* 旧软件 I2C 文件的引脚别名 (工程不再用软件 I2C 驱动屏幕) */
+#define BOARD_SCREEN_I2C_PORT BOARD_I2C2_PORT
+#define BOARD_SCREEN_I2C_CLK BOARD_I2C2_GPIO_CLK
+#define BOARD_SCREEN_I2C_SCL_PIN BOARD_I2C2_SCL_PIN
+#define BOARD_SCREEN_I2C_SDA_PIN BOARD_I2C2_SDA_PIN
 
 /* RS485/UART5: PC12=TX, PD2=RX, PB3=EN */
 #define BOARD_RS485_EN_PORT GPIOB
@@ -88,7 +95,7 @@
 #define BOARD_DEMCR_TRCENA (1UL << 24)
 #define BOARD_DWT_CTRL_CYCCNTENA (1UL << 0)
 
-/* DWT 周期计数器 (WS2812 / 软件 I2C 用来自旋微秒级延时) */
+/* DWT 周期计数器 (WS2812 / I2C 总线恢复用来自旋微秒级延时) */
 void Board_DwtInit(void);
 void Board_DwtDelayCycles(uint32_t cycles);
 

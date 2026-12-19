@@ -52,7 +52,7 @@
   * 传感器:
   *   ICM-42670-P  硬件 I2C1 (PB6=SCL, PB7=SDA, 100kHz)  加速度 ±4g / 陀螺 ±1000dps @200Hz
   *   AHT20        硬件 I2C1 (PB6=SCL, PB7=SDA, 100kHz)  与 IMU 共总线, 500ms 采一次
-  *   SSD1306      软件 I2C  (PB10=SCL, PB11=SDA) 外接小屏
+ *   SSD1306      硬件 I2C2 (PB10=SCL, PB11=SDA) 外接可选小屏
  *
   * 库仑计:
   *   USART2 PA3 RX, 125000 8N1, 10 字节原始帧 (coulomb.h)
@@ -333,7 +333,7 @@ static void Show_BoardInfo(uint8_t oled_ok)
     Board_UartSend("OLED   = ");
     if (oled_ok != 0u)
     {
-        Board_UartSend("OK (SSD1306 @0x3C, soft I2C PB10/PB11)\r\n");
+        Board_UartSend("OK (SSD1306 @0x3C, hardware I2C2 PB10/PB11)\r\n");
     }
     else
     {
@@ -445,7 +445,7 @@ int main(void)
     Coulomb_Init();        /* USART2 PA3: 库仑计 125000 8N1 */
 
     Ws2812_Init();
-    /* OLED 走 PB10/PB11 软件 I2C; AHT20 与 IMU 走 PB6/PB7 硬件 I2C1 */
+    /* OLED 走 PB10/PB11 硬件 I2C2 (选配，检测不到就跳过); AHT20 与 IMU 走 PB6/PB7 硬件 I2C1 */
     (void)I2c1_Init();
     oled_ok = Ssd1306_Init();
     aht_ok = Aht20_Init();

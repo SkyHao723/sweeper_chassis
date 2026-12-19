@@ -535,6 +535,16 @@
               <FilePath>.\hardware\i2c1.h</FilePath>
             </File>
             <File>
+              <FileName>i2c2.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>.\hardware\i2c2.c</FilePath>
+            </File>
+            <File>
+              <FileName>i2c2.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>.\hardware\i2c2.h</FilePath>
+            </File>
+            <File>
               <FileName>icm42670.c</FileName>
               <FileType>1</FileType>
               <FilePath>.\hardware\icm42670.c</FilePath>
@@ -1355,6 +1365,16 @@
               <FileName>i2c1.h</FileName>
               <FileType>5</FileType>
               <FilePath>.\hardware\i2c1.h</FilePath>
+            </File>
+            <File>
+              <FileName>i2c2.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>.\hardware\i2c2.c</FilePath>
+            </File>
+            <File>
+              <FileName>i2c2.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>.\hardware\i2c2.h</FilePath>
             </File>
             <File>
               <FileName>icm42670.c</FileName>
