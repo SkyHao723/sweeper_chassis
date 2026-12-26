@@ -47,13 +47,15 @@ static void Gamepad_LogState(void)
 {
   char line[160];
   (void)snprintf(line, sizeof(line),
-                 "[gamepad] X=%u Y=%u RX=%u RY=%u Z=%u BTN=%02X HAT=%u FRAMES=%lu\r\n",
+                 "[gamepad] X=%u Y=%u RX=%u RY=%u Z=%u BTN=%02X LS=%u RS=%u HAT=%u FRAMES=%lu\r\n",
                  (unsigned)s_state.x_raw,
                  (unsigned)s_state.y_raw,
                  (unsigned)s_state.rx_raw,
                  (unsigned)s_state.ry_raw,
                  (unsigned)s_state.z_raw,
                  (unsigned)s_state.buttons,
+                 (unsigned)s_state.ls,
+                 (unsigned)s_state.rs,
                  (unsigned)s_state.hat,
                  (unsigned long)s_state.frames);
   Board_UartSend(line);
@@ -331,6 +333,13 @@ void Gamepad_Task(void)
 {
   s_state.task_ticks++;
   (void)USBH_Process(&hUsbHostFS);
+
+  /* 每秒输出一次当前状态，方便网页/监控在没有按键变化时也能判断数据新鲜度 */
+  if ((s_state.report_valid != 0U) &&
+      ((s_state.task_ticks - s_last_log_task) >= 1000U))
+  {
+    Gamepad_LogState();
+  }
 }
 
 const Gamepad_StateTypeDef *Gamepad_GetState(void)
