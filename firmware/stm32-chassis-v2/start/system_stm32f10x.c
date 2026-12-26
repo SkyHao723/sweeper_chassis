@@ -1064,6 +1064,7 @@ static void SetSysClockTo72(void)
     while ((RCC->CFGR & (uint32_t)RCC_CFGR_SWS) != (uint32_t)0x08)
     {
     }
+    RCC->CFGR &= (uint32_t)~RCC_CFGR_OTGFSPRE;
   }
   else
   { /* If HSE fails to start-up, the application will have wrong clock 

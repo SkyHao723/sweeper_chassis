@@ -12,6 +12,7 @@
 #include "coulomb.h"
 #include "can_dm.h"
 #include "motion.h"
+#include "usb_gamepad.h"
 
 /**
   ******************************************************************************
@@ -417,6 +418,7 @@ int main(void)
     uint8_t key_raw = 0;
     uint8_t key_state = 0;
     uint8_t key_stable_cnt = 0;
+    uint8_t sub_tick = 0;
 
     /* 传感器数据 */
     Icm42670_Sample imu;
@@ -473,6 +475,7 @@ int main(void)
     Proto_Init();
 
     Show_BoardInfo(oled_ok);
+    Gamepad_Init();
 
     /* 传感器自检结果打到串口 */
     Board_UartSend("[imu] addr=");
@@ -514,7 +517,13 @@ int main(void)
 
     for (;;)
     {
-        Delay_ms(TICK_MS);
+        Delay_ms(1U);
+        Gamepad_Task();
+        if (++sub_tick < TICK_MS)
+        {
+            continue;
+        }
+        sub_tick = 0u;
         tick++;
         now_ms = tick * TICK_MS;
 
